@@ -25,7 +25,7 @@ _builds: list[threading.Thread] = []
 def needed(target, cfg, tp_size: int = 1) -> list:
     """The extension loaders serving `target` under `cfg` calls at its first uses. A loader missing here still builds
     at its first use, as before; one listed that the target never calls only costs its build."""
-    from hibana.kernels import (fp8_gemv_cuda, gdn_verify, inkling, iq2_moe, kv_copy, nemotron_moe, nvfp4_moe,
+    from hibana.kernels import (fp8_gemv_cuda, gdn_verify, inkling, kv_copy, nemotron_moe, nvfp4_moe,
                                 verify_attn_cuda, w3)
     spec = cfg.spec not in (None, "", "0")  # the server installs its resolved depth; None: a tool without speculation
     loaders = []
@@ -39,8 +39,6 @@ def needed(target, cfg, tp_size: int = 1) -> list:
     w3_experts = cfg.w3_decode and cfg.flashnext_experts == "w3" and target.name != "qwen4"
     if target.family == "flashnext" and tp_size == 1 and not w3_experts:
         loaders.append(nvfp4_moe._module)
-    if target.name == "bolt" and cfg.bolt_experts == "fp8":
-        loaders.append(iq2_moe._module)
     if target.family == "flashnext":
         from hibana.model.flashnext import ple
         if cfg.flashnext_trunk == "fp8":  # the FP8 trunk's decode and verify rows (`small_rows`), the MTP head's decode rows

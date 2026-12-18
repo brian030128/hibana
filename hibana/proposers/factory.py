@@ -19,7 +19,7 @@ def draft_snapshot(proposer, draft_dir=None, target=None):
     directory = Path(draft_dir)
     if not (directory / "config.json").is_file() or not (directory / "model.safetensors").is_file():
         raise FileNotFoundError(f"draft directory {directory} needs config.json and model.safetensors")
-    wanted = ("DFlash2DraftModel", "LiLiCorrDraftModel")
+    wanted = ("DFlash2DraftModel",)
     architectures = json.loads((directory / "config.json").read_text()).get("architectures")
     if not architectures or len(architectures) != 1 or architectures[0] not in wanted:
         raise ValueError(f"draft directory {directory} holds {architectures}, expected one of {wanted} for {proposer}")
@@ -60,14 +60,10 @@ def create(proposer, k, model, context, num_pages, *, draft_precision='bf16', dr
         from hibana.model.parallel_draft import ParallelDraftModel
         from hibana.proposers.parallel import ParallelProposer
         snapshot = draft_snapshot(proposer, draft_dir, model.target)
-        cls = ParallelDraftModel
-        if json.loads((snapshot / 'config.json').read_text())['architectures'] == ['LiLiCorrDraftModel']:
-            from hibana.model.lilicorr import LiLiCorrDraftModel
-            cls = LiLiCorrDraftModel
-        adapter = ParallelProposer(cls(snapshot, model, context.max_context, precision=draft_precision), context, k, proposer)
+        adapter = ParallelProposer(ParallelDraftModel(snapshot, model, context.max_context, precision=draft_precision), context, k, proposer)
         from hibana.engine.config import current
         cfg = current()
-        if cfg.draft_head != "fp8" and not cfg.w3_decode and cls is ParallelDraftModel and model.target.name == "qwen4":
+        if cfg.draft_head != "fp8" and not cfg.w3_decode and model.target.name == "qwen4":
             # Qwen4 (no 3-bit decode copies): the selector's top-k from a low-bit copy of the lm_head, its shortlist
             # rescored by the FP8 rows; the shortlist is 4x the top-k, so the exact top-k is nearly always on it
             # (verification is unchanged). Tensor-parallel ranks each hold a slice of the vocabulary and agree on the

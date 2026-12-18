@@ -118,7 +118,7 @@ def ensure_w3(s: Settings, log=print, fetch: bool = True) -> Path | None:
 
     HIBANA_W3_CHECKPOINT=auto (the default) serves w3-checkpoints/<target>-current and keeps that link on the
     target's pinned published revision (weights/w3_checkpoint.fetch: a new pin downloads, a local calibration stays
-    with a note; Bolt publishes none, so its link names a local calibration). Without one the 27B serves nearest-rounded copies; Flash-Next and Nemotron refuse to start
+    with a note). Without one the 27B serves nearest-rounded copies; Flash-Next and Nemotron refuse to start
     (`w3_required`), Flash-Next naming HIBANA_W3_DECODE=0 for its FP8 trunk on purpose."""
     if s.get("HIBANA_W3_DECODE", "0") != "1":
         return None

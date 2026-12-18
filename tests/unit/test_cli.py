@@ -140,20 +140,20 @@ def test_serve_needs_a_named_model(home, monkeypatch):
     started = []
     monkeypatch.setattr(run.guard, "start_thread", lambda **kw: None)
     monkeypatch.setattr(cli, "run_engine", lambda args, parser: started.append(os.environ["HIBANA_TARGET"]) or 0)
-    with pytest.raises(SystemExit, match="name a model: 27b, flashnext, nemotron, bolt, inkling or qwen4"):
+    with pytest.raises(SystemExit, match="name a model: 27b, flashnext, nemotron, inkling or qwen4"):
         cli.main(["serve"])
     assert started == []
-    (home / "none.env").write_text("HIBANA_TARGET=bolt\n")
-    assert cli.main(["serve"]) == 0 and started == ["bolt"]
-    os.environ["HIBANA_TARGET"] = "flashnext"  # not monkeypatch: it would restore the bolt serve installed, after `home`
+    (home / "none.env").write_text("HIBANA_TARGET=inkling\n")
+    assert cli.main(["serve"]) == 0 and started == ["inkling"]
+    os.environ["HIBANA_TARGET"] = "flashnext"  # not monkeypatch: it would restore the inkling serve installed, after `home`
     assert cli.main(["serve"]) == 0 and started[-1] == "flashnext"
 
 
 def test_nothing_serving_names_every_target(home, capsys):
-    with pytest.raises(SystemExit, match="hibana serve 27b, flashnext, nemotron, bolt, inkling or qwen4 first"):
+    with pytest.raises(SystemExit, match="hibana serve 27b, flashnext, nemotron, inkling or qwen4 first"):
         cli.main(["chat"])
     assert run.status(cli.build_parser().parse_args(["status"])) == 0
-    assert "hibana serve 27b, flashnext, nemotron, bolt, inkling or qwen4" in capsys.readouterr().out
+    assert "hibana serve 27b, flashnext, nemotron, inkling or qwen4" in capsys.readouterr().out
 
 
 def test_serve_refuses_a_busy_port_and_bad_settings(home, monkeypatch):
@@ -198,7 +198,7 @@ def test_service_start_composes_systemd_run(home, monkeypatch, tmp_path):
 def test_stop_status_and_logs_follow_what_is_serving(home, monkeypatch, capsys):
     stopped = []
     monkeypatch.setattr(service, "stop", lambda unit: stopped.append(unit) or unit == "hibana-flashnext")
-    assert cli.main(["stop"]) == 0 and stopped == ["hibana-qwen38", "hibana-flashnext", "hibana-nemotron", "hibana-bolt", "hibana-inkling", "hibana-qwen4"]
+    assert cli.main(["stop"]) == 0 and stopped == ["hibana-qwen38", "hibana-flashnext", "hibana-nemotron", "hibana-inkling", "hibana-qwen4"]
     assert "stopped hibana-flashnext" in capsys.readouterr().out
     monkeypatch.setattr(ctl, "server_info", lambda port: {"config": {"profile": "fast"}, "tp_size": 1, "context_length": 262144,
                                                            "max_running_requests": 4} if port == "30004" else None)

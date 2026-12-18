@@ -98,8 +98,6 @@ class Target:
     stop_token_ids: tuple[int, ...] = (248046, 248044)  # Qwen3.8: <|im_end|>, <|endoftext|>
     # Chat template variables the server renders with unless a request's chat_template_kwargs sets them.
     template_defaults: tuple[tuple[str, object], ...] = ()
-    # Puzzle MoE blocks: (checkpoint index, expert count, intermediate width, top-k).
-    moe_block_specs: tuple[tuple[int, int, int, int], ...] = ()
     # The recurrent layers' recurrence: "gdn" (Gated DeltaNet) or "mamba2"; it picks the state formats
     # (`launch.settings.SSM_STATES`) and the accepted-state replay.
     recurrence: str = "gdn"
@@ -254,9 +252,6 @@ class Target:
         raise FileNotFoundError(f"pinned snapshot {self.model_revision} not found under {root}")
 
     def load_model_config(self, snap: Path) -> dict:
-        if self.name == "bolt":
-            from hibana.model.bolt.config import check_config
-            return check_config(self, snap)
         if self.family == "nemotron":
             from hibana.model.nemotron.config import check_config
             return check_config(self, snap)
@@ -426,23 +421,6 @@ FLASHNEXT = _flashnext()
 NEMOTRON = _nemotron()
 
 
-def _bolt() -> Target:
-    from hibana.model.bolt import config as c
-    # Same recurrence and attention as Super; Puzzle prunes only the MoE geometry.
-    return replace(NEMOTRON, name="bolt", model_id=c.MODEL_ID, model_revision=c.MODEL_REVISION,
-                   model_cache_key=c.MODEL_CACHE_KEY, layer_types=c.LAYER_TYPES,
-                   max_position_embeddings=c.BOLT.context, num_experts=0, experts_per_token=9,
-                   moe_intermediate_size=0, mtp_layers=0, w3_repo=None, w3_revision=None,
-                   prefill_chunk=c.PREFILL_CHUNK, solo_prefill_chunk=0,
-                   weight_load_peak_bytes=c.WEIGHT_LOAD_PEAK_BYTES,
-                   draft_pins=tuple((name, *pin) for name, pin in c.DRAFT_PINS.items()),
-                   moe_block_specs=tuple((i, e, width, 9) for i, e, width in c.MOE_SPECS),
-                   kv_formats=("fp8", "sim-bf16"))  # sim-bf16: the parity tests' unquantized cache
-
-
-NEMOTRON_BOLT = _bolt()
-
-
 def _inkling() -> Target:
     from hibana.model.inkling import config as c
     # The target's layers are the 48 layer visits a token makes (model/inkling/config.py): each keeps its own K/V, so
@@ -494,7 +472,7 @@ def _qwen4() -> Target:
 
 
 QWEN4 = _qwen4()
-TARGETS: dict[str, Target] = {t.name: t for t in (QWEN38, FLASHNEXT, NEMOTRON, NEMOTRON_BOLT, INKLING, QWEN4)}
+TARGETS: dict[str, Target] = {t.name: t for t in (QWEN38, FLASHNEXT, NEMOTRON, INKLING, QWEN4)}
 DEFAULT_TARGET = QWEN38
 
 
@@ -509,9 +487,7 @@ def get(name: str | None) -> Target:
 
 def load_model(target: Target, snap: Path, **kwargs):
     """Construct the target's model object; the executor reads its `.target` and `.weights_identity`."""
-    if target.name == "bolt":
-        from hibana.model.bolt.model import Bolt as cls
-    elif target.family == "qwen38":
+    if target.family == "qwen38":
         from hibana.model.qwen38 import Qwen38 as cls
     elif target.family == "flashnext":
         from hibana.model.flashnext.model import FlashNext as cls

@@ -66,8 +66,6 @@ def test_each_target_builds_what_its_settings_use():
     assert "hibana.kernels.kv_copy.module" in names("qwen38", HIBANA_SSD=1)
     assert "hibana.kernels.kv_copy.module" not in names("qwen38")
     assert "hibana.kernels.nemotron_moe._module" in names("nemotron")
-    assert "hibana.kernels.iq2_moe._module" in names("bolt", HIBANA_BOLT_EXPERTS="fp8")
-    assert "hibana.kernels.iq2_moe._module" not in names("bolt")  # b12x experts
     nvfp4 = "hibana.kernels.nvfp4_moe._module"
     assert nvfp4 in names("flashnext") and nvfp4 in names("qwen4", HIBANA_W3_DECODE=1)  # Qwen4: no 3-bit experts
     assert nvfp4 not in names("flashnext", HIBANA_W3_DECODE=1)  # the 3-bit experts
