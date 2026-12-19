@@ -11,6 +11,8 @@ class WarmupExecutor:
     def __init__(self, max_batch, speculative):
         self.max_batch = max_batch
         self.target = SimpleNamespace(first_text_token=0, vocab_size=1000)
+        self.profile = SimpleNamespace(chunk_size=2048, solo_chunk_size=8192, max_context=32768)
+        self.chunks = []
         self.admitted, self.released, self.decoded = [], [], []
         self.live = set()
         self.prefilled = set()
@@ -26,6 +28,7 @@ class WarmupExecutor:
     def prefill(self, req, max_tokens=None):
         assert id(req) in self.live
         self.prefilled.add(id(req))
+        self.chunks.append((len(req.ids), max_tokens))
 
     def prefill_batch(self, chunks):
         for req, _ in chunks:
@@ -62,6 +65,7 @@ def test_warmup_respects_decode_capacity_and_releases_all_requests(monkeypatch, 
     assert len(ex.admitted) == len(ex.released)
     assert synchronized == [True]
     assert ex.reset_count == int(speculative)
+    assert ex.chunks.count((8492, 8192)) == 1 and ex.chunks.count((8492, None)) == 1  # a full solo chunk, then the tail
     if speculative:
         assert max(map(len, ex.decoded)) <= max_batch
         # Existing normal-capacity warmups still cover the single, two, and

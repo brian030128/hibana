@@ -824,6 +824,15 @@ class Executor:
         self.prefill_batch([(b, 40), (c, 70)])
         for r in (a, b, c):
             self.release(r)
+        # A full solo chunk and a tail with its prefix, as a long prompt arriving alone prefills, so the first long
+        # request does not pay the first use of the long-chunk paths (their kernels' setup and the allocator's growth to
+        # the chunk's activations): on Thor the first 13.6K-token prompt took 10 s to minutes against 3 to 8 s after
+        solo = self.profile.solo_chunk_size or self.profile.chunk_size
+        if solo > 256 and solo + 300 < self.profile.max_context:
+            a = self.admit(random_ids(solo + 300, 16, *text), params)
+            self.prefill(a, max_tokens=solo)
+            self.prefill(a)
+            self.release(a)
         if self.max_batch > 4:
             self.flush_cache()  # sixteen live warmup rows need every state slot the plan guarantees
         if self.spec is not None:
