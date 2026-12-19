@@ -25,12 +25,14 @@ _builds: list[threading.Thread] = []
 def needed(target, cfg, tp_size: int = 1) -> list:
     """The extension loaders serving `target` under `cfg` calls at its first uses. A loader missing here still builds
     at its first use, as before; one listed that the target never calls only costs its build."""
-    from hibana.kernels import (fp8_gemv_cuda, gdn_verify, inkling, iq2_moe, kv_copy, nemotron_moe, nvfp4_moe,
+    from hibana.kernels import (fp8_gemv_cuda, gdn_verify, inkling, iq2_moe, kv_copy, nemotron_moe, nf12, nvfp4_moe,
                                 verify_attn_cuda, w3)
     spec = cfg.spec not in (None, "", "0")  # the server installs its resolved depth; None: a tool without speculation
     loaders = []
     if target.family == "inkling":
         loaders.append(inkling._module)
+        if cfg.inkling_trunk == "nf12":
+            loaders.append(nf12._module)
     if target.name == "nemotron":
         loaders.append(nemotron_moe._module)
         if not cfg.w3_decode or (spec and cfg.proposer == "mtp"):  # the FP8 trunk's decode rows, or the MTP layer's
