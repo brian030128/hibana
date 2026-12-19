@@ -60,11 +60,12 @@ class KvPool:
         self.padding_rows = padding_rows
         self.padding_pages = torch.arange(num_pages, num_pages + padding_rows, dtype=torch.int32, device=device)
         if window_pages:
-            if nvfp4 or page_size != 1 or not self.target.window_layer_ids:
+            own = self.target.window_kv_bf16  # its format is the target's, whatever the full layers'
+            if (nvfp4 and not own) or page_size != 1 or not self.target.window_layer_ids:
                 raise ValueError("a sliding pool needs sliding-window layers, FP8 or BF16 pages and one token a page")
             window = [i for i in layer_ids if i in self.target.window_layer_ids]
             self.sliding = SlidingPool(window_pages, num_pages, self.target.sliding_window, window, device, self.num_kv_heads,
-                                       self.head_dim, dtype, padding_rows, rounding)
+                                       self.head_dim, torch.bfloat16 if own else dtype, padding_rows, None if own else rounding)
             layer_ids = [i for i in layer_ids if i not in self.sliding.layers]
         self.layer_ids = layer_ids
         shape = (num_pages + padding_rows, page_size, self.num_kv_heads, self.head_dim // 2 if nvfp4 else self.head_dim)

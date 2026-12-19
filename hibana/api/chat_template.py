@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 
 import jinja2
@@ -34,7 +35,8 @@ class ChatTemplate:
     def __init__(self, snap: Path, defaults: tuple[tuple[str, object], ...] = (), chat_format: str = "qwen",
                  efforts: tuple[tuple[str, str], ...] = ()):
         """`chat_format` (`Target.chat_format`): "inkling" renders with transformers' template dialect (its `tojson`
-        arguments and `generation` blocks) and turns `enable_thinking` into the template's `reasoning_effort`."""
+        arguments and `generation` blocks) and turns `enable_thinking` into the template's `reasoning_effort`, as does
+        "muse", whose least effort is low (its template has no thinking switch)."""
         self.defaults = dict(defaults)  # the target's template variables; a render's own kwargs win
         self.chat_format = chat_format
         self.efforts = dict(efforts) or None  # client effort -> the template's reasoning_effort (api/validation._EFFORT otherwise)
@@ -52,6 +54,7 @@ class ChatTemplate:
             undefined=jinja2.Undefined,
         )
         env.globals["raise_exception"] = _raise_exception
+        env.globals["strftime_now"] = lambda fmt: datetime.now().strftime(fmt)  # transformers' (Muse states the date)
         env.filters["tojson"] = _tojson if transformers else jinja2.filters.do_tojson if hasattr(jinja2.filters, "do_tojson") else None
         self._template = env.from_string(source)
         # Nemotron's templates take no reasoning_effort, only medium_effort (its "{reasoning effort: efficient}" line):
@@ -69,6 +72,8 @@ class ChatTemplate:
     ) -> str:
         if self.chat_format == "inkling" and not enable_thinking:
             kwargs.setdefault("reasoning_effort", "none")  # thinking off: effort 0
+        if self.chat_format == "muse" and not enable_thinking:
+            kwargs.setdefault("reasoning_effort", "low")
         if self._effort_to_medium and "reasoning_effort" in kwargs:
             effort = kwargs.pop("reasoning_effort")
             kwargs.setdefault("medium_effort", effort in ("low", "medium"))

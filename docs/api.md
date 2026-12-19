@@ -111,8 +111,8 @@ engine.
   parsed calls come back as `tool_calls` (`tool_use` blocks on Messages).
 - A forced `tool_choice` cannot be combined with a JSON `response_format`; either needs `tools` / a schema.
 - `/get_server_info` counts constrained requests by kind (`constrained`).
-- Inkling 2 Mini rejects constrained requests (a JSON `response_format`, a required or named `tool_choice`) with 400:
-  its turns are framed by tokens the grammar cannot emit.
+- Inkling 2 Mini and Muse Glimmer reject constrained requests (a JSON `response_format`, a required or named
+  `tool_choice`) with 400: their turns are framed by tokens the grammar cannot emit.
 
 ## Images
 

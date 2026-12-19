@@ -72,6 +72,9 @@ def create(proposer, k, model, context, num_pages, *, draft_precision='bf16', dr
         if json.loads((snapshot / 'config.json').read_text())['architectures'] == ['LiLiCorrDraftModel']:
             from hibana.model.lilicorr import LiLiCorrDraftModel
             cls = LiLiCorrDraftModel
+        elif model.target.family == 'muse':
+            from hibana.model.muse.draft import MuseDraftModel
+            cls = MuseDraftModel
         adapter = ParallelProposer(cls(snapshot, model, context.max_context, precision=draft_precision), context, k, proposer)
         from hibana.engine.config import current
         cfg = current()
