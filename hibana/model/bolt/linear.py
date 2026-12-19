@@ -94,6 +94,19 @@ class PackedLinear:
         return cls(shard(weights[0]).contiguous(), "NVFP4", shard(w.get(f"{p}.weight_scale").to(device)).contiguous(),
                    w.get(f"{p}.weight_scale_2").to(device).float().reshape(()), shard=shard)
 
+    @classmethod
+    def fused(cls, w, prefixes, device):
+        """NVFP4 projections of one input, stacked: the checkpoint gives them one tensor scale. Rows are padded with
+        zeros to the 128 the packed layout counts in."""
+        gains = [w.get(f"{p}.weight_scale_2").float().reshape(()) for p in prefixes]
+        if any(g != gains[0] for g in gains):
+            raise ValueError(f"fused NVFP4 projections must share weight_scale_2: {prefixes}")
+        weight, scales = (torch.cat([w.get(f"{p}.{part}").to(device) for p in prefixes]) for part in ("weight", "weight_scale"))
+        pad = -weight.shape[0] % 128
+        if pad:
+            weight, scales = (torch.cat([t, t.new_zeros((pad, t.shape[1]))]) for t in (weight, scales))
+        return cls(weight.contiguous(), "NVFP4", scales.contiguous(), gains[0].to(device))
+
     def prepare(self, rows: PlanRows = PlanRows()) -> None:
         """Declare and compile the b12x plan for `rows` (Q8_0/IQ2_XXS: packing first and releasing the checkpoint
         copy). Compiling happens here, on the loading thread: b12x prepares lazily on the thread that owns its

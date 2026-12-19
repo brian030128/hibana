@@ -84,10 +84,11 @@ class Executor:
         width = max(MAX_DEPTHS.values()) + 1  # the widest verify block any proposer may use
         window_bytes, plan_page_bytes, slot_bytes, window_step = 0, None, state_bytes, 0
         if self.target.window_layer_ids:
-            if cfg.kv_format == "nvfp4":
+            bf16 = self.target.window_kv_bf16
+            if cfg.kv_format == "nvfp4" and not bf16:
                 raise ValueError(f"{self.target.name}'s sliding pool serves FP8 or simulated KV formats (HIBANA_KV_FORMAT)")
             plan_page_bytes = self.target.split_kv_bytes()[0]
-            window_bytes = self.target.split_kv_bytes(1 if cfg.kv_format == "fp8" else 2)[1]  # the screens' BF16 pages
+            window_bytes = self.target.split_kv_bytes(1 if cfg.kv_format == "fp8" and not bf16 else 2)[1]  # the screens' BF16 pages
             slot_bytes = state_bytes + self.target.sliding_window * window_bytes
             window_step = max_batch * width + max(self.profile.prefill_budget, self.profile.chunk_size, self.profile.solo_chunk_size)
 
@@ -136,10 +137,9 @@ class Executor:
         if cfg.kv_format == "nvfp4":
             # 4.5 bits a value (codes and scales) where FP8 takes 8: the memory planned for FP8 pages holds more of
             # them (the 27B 16/9; Flash-Next ~1.4, its BF16 index keys unchanged)
-            nvfp4 = True
-            kv_token_bytes = self.target.nvfp4_kv_bytes_per_token
+            nvfp4, planned_bytes, kv_token_bytes = True, kv_token_bytes, self.target.nvfp4_kv_bytes_per_token
             if planned_pages and not cfg.kv_pool_tokens:
-                num_pages = num_pages * (self.target.kv_bytes_per_token + extra_page) // (kv_token_bytes + extra_page)
+                num_pages = num_pages * (planned_bytes + extra_page) // (kv_token_bytes + extra_page)
         elif cfg.kv_format != "fp8":
             # An accuracy screen: a BF16 pool whose writes round through the screened format, in the FP8 pool's memory
             from hibana.kernels.kv_fp4 import SIMULATED

@@ -112,8 +112,8 @@ class Target:
     # Bytes of per-slot state the model registers beyond the recurrent layers' (`StatePool.register_aux`), where
     # the memory plan must count them (Inkling's convolution windows are all of its slot).
     slot_state_bytes: int = 0
-    # How the chat API frames a conversation: "qwen" (<think> and <tool_call> text tags) or "inkling" (message and
-    # content tokens; api/parsers/inkling.py).
+    # How the chat API frames a conversation: "qwen" (<think> and <tool_call> text tags), "inkling" (message and
+    # content tokens; api/parsers/inkling.py) or "muse" (messages to a recipient; api/parsers/muse.py).
     chat_format: str = "qwen"
     # The snapshot's subfolder holding tokenizer.json and chat_template.jinja ("": its root). Qwen4 ships its Jinja
     # template and `tokenizers` vocabulary in tokenizer-compat/ beside its own Python encoder.
@@ -130,6 +130,10 @@ class Target:
     # pool of their own that keeps only the windows still needed (`KvPool`).
     window_layer_ids: tuple[int, ...] = ()
     sliding_window: int = 0
+    # The window layers' K/V stay BF16 whatever HIBANA_KV_FORMAT stores the full layers' in (Muse Glimmer, as trained).
+    window_kv_bf16: bool = False
+    # A factor on every attention score besides 1 / sqrt(head_dim).
+    score_scale: float = 1.0
     # The code the Flash-Next model serves the checkpoint's vision tower with (engine/contracts.VisionEncoder):
     # "qwen_vision" (the Qwen3.8 tower, model/qwen_vision.py) or "qwen4" (the same tower in its reference's BF16
     # arithmetic, model/qwen4/vision.py).
@@ -203,8 +207,9 @@ class Target:
     @property
     def nvfp4_kv_bytes_per_token(self) -> int:
         """`kv_bytes_per_token` with K and V as NVFP4 (`HIBANA_KV_FORMAT=nvfp4`): half a byte a value and an E4M3 scale
-        per 16, 9/16 of FP8's; the index keys stay BF16."""
-        return 2 * self.num_kv_heads * self.head_dim * 9 // 16 * len(self.attention_layer_ids) + self.index_bytes_per_token
+        per 16, 9/16 of FP8's; the index keys stay BF16, and window layers keep theirs in their own pool."""
+        layers = len(self.attention_layer_ids) - len(self.window_layer_ids)
+        return 2 * self.num_kv_heads * self.head_dim * 9 // 16 * layers + self.index_bytes_per_token
 
     @property
     def index_bytes_per_token(self) -> int:
@@ -297,6 +302,9 @@ class Target:
         if self.family == "nemochonk":
             from hibana.model.nemochonk.config import check_config
             return check_config(self, snap)
+        if self.family == "muse":
+            from hibana.model.muse.config import check_config
+            return check_config(self, snap)
         cfg = json.loads((snap / "config.json").read_text())
         text = cfg["text_config"]
         expected = {
@@ -331,7 +339,7 @@ class Target:
         return cfg
 
     def layer_types_of(self, cfg: dict) -> list[str]:
-        if self.family in ("nemotron", "inkling", "nemochonk"):  # `check_config` matched the block pattern
+        if self.family in ("nemotron", "inkling", "nemochonk", "muse"):  # `check_config` matched the block pattern
             return list(self.layer_types)
         types = cfg["text_config"]["layer_types"]
         if tuple(types) != self.layer_types:
@@ -559,7 +567,32 @@ def _nemochonk() -> Target:
 
 QWEN4 = _qwen4()
 NEMOCHONK = _nemochonk()
-TARGETS: dict[str, Target] = {t.name: t for t in (QWEN38, FLASHNEXT, NEMOTRON, NEMOTRON_BOLT, INKLING, QWEN4, NEMOCHONK)}
+
+
+def _muse() -> Target:
+    from hibana.model.muse import config as c
+    # Dense and without recurrent layers: every layer is an attention layer, three of four over a sliding window.
+    return Target(
+        name="muse", family="muse",
+        model_id=c.MODEL_ID, model_revision=c.MODEL_REVISION, model_cache_key=c.MODEL_CACHE_KEY,
+        architecture=c.MODEL_ARCHITECTURE, hidden_size=c.HIDDEN_SIZE, intermediate_size=c.INTERMEDIATE_SIZE,
+        num_layers=c.NUM_LAYERS, layer_types=("full_attention",) * c.NUM_LAYERS,
+        num_attention_heads=c.NUM_ATTENTION_HEADS, num_kv_heads=c.NUM_KV_HEADS, head_dim=c.HEAD_DIM,
+        partial_rotary_factor=1.0, rope_theta=c.ROPE_THETA,
+        linear_num_key_heads=0, linear_num_value_heads=0, linear_key_head_dim=0, linear_value_head_dim=0,
+        linear_conv_kernel=1, vocab_size=c.VOCAB_SIZE, rms_norm_eps=c.RMS_NORM_EPS,
+        max_position_embeddings=c.MAX_POSITION_EMBEDDINGS, nvfp4_group_size=c.NVFP4_GROUP_SIZE,
+        weight_load_peak_bytes=c.WEIGHT_LOAD_PEAK_BYTES, prefill_chunk=c.PREFILL_CHUNK,
+        stop_token_ids=c.STOP_TOKEN_IDS, kv_formats=("nvfp4", "fp8", "sim-bf16"), chat_format="muse",
+        template_defaults=(("bos_token", "<|begin_of_text|>"),),
+        template_efforts=tuple(c.TEMPLATE_EFFORTS.items()),
+        draft_pins=tuple((name, *pin) for name, pin in c.DRAFT_PINS.items()),
+        window_layer_ids=c.LOCAL_LAYERS, sliding_window=c.SLIDING_WINDOW, window_kv_bf16=True, score_scale=c.QK_SCALE,
+    )
+
+
+MUSE = _muse()
+TARGETS: dict[str, Target] = {t.name: t for t in (QWEN38, FLASHNEXT, NEMOTRON, NEMOTRON_BOLT, INKLING, QWEN4, NEMOCHONK, MUSE)}
 DEFAULT_TARGET = QWEN38
 
 
@@ -586,6 +619,8 @@ def load_model(target: Target, snap: Path, **kwargs):
         from hibana.model.inkling.model import Inkling as cls
     elif target.family == "nemochonk":
         from hibana.model.nemochonk.model import load_nemochonk as cls
+    elif target.family == "muse":
+        from hibana.model.muse.model import Muse as cls
     else:
         raise ValueError(f"no loader for target {target.name!r}")
     from hibana.distributed import get_tp_info

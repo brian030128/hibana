@@ -147,3 +147,34 @@ def test_inkling_another_roles_message_ends_the_turn():
            "<|end_message|><|message_model|><|content_text|>not the model's")
     p.finish()
     assert p.content == "Hi." and p.reasoning == ""
+
+
+MUSE_TURN = (" to=self<|message|>Need both.<|eom|><|start|>assistant to=commentary<|message|>Checking a < b.<|eom|>"
+             '<|start|>assistant to=search<|message|><atem:function_calls>\n<atem:invoke name="search">\n'
+             '<atem:parameter name="query">if (a < b) &amp;\n< |x|></atem:parameter>\n<atem:parameter name="limit">3</atem:parameter>\n'
+             "</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=search<|message|><atem:function_calls>\n"
+             '<atem:invoke name="search">\n</atem:invoke>\n</atem:function_calls><|eot|>')
+
+
+@pytest.mark.parametrize("step", [1, 3, 7, 1000])
+def test_muse_turn_splits_by_recipient_at_any_chunking(step):
+    """Muse Glimmer names each message's recipient: self is reasoning, commentary and user are content, and each tool
+    message's call is cast by the tool's schema, its value kept verbatim but for the template's broken "<|"."""
+    from hibana.api.parsers.muse import MuseParser
+    p = MuseParser(tools=True)
+    deltas = [p.feed(MUSE_TURN[i:i + step]) for i in range(0, len(MUSE_TURN), step)] + [p.finish()]
+    assert "".join(r for r, _ in deltas) == p.reasoning == "Need both."
+    assert "".join(c for _, c in deltas) == p.content
+    tools = [{"function": {"name": "search", "parameters": {"properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}}}}]
+    content, calls = parse_tool_calls(p.content, tools)
+    assert content == "Checking a < b."
+    assert [json.loads(c["function"]["arguments"]) for c in calls] == [{"query": "if (a < b) &amp;\n<|x|>", "limit": 3}, {}]
+
+
+def test_muse_call_cut_off_stays_in_the_content():
+    from hibana.api.parsers.muse import MuseParser
+    p = MuseParser(tools=True)
+    body = '<atem:function_calls>\n<atem:invoke name="search">\n<atem:parameter name="query">a'
+    p.feed(" to=search<|message|>" + body)
+    p.finish()
+    assert parse_tool_calls(p.content, None) == (body, [])

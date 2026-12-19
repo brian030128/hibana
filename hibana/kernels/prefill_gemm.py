@@ -21,8 +21,9 @@ from functools import lru_cache
 
 import torch
 
-# (out_features, in_features) of an NVFP4 linear: (fewest rows, tactic). The 27B's MLP gate/up and down projections.
-TACTICS = {(34816, 5120): (1024, 24), (5120, 17408): (1536, 25)}
+# (out_features, in_features) of an NVFP4 linear: (fewest rows, tactic). The 27B's MLP gate/up and down projections, and
+# Muse Glimmer's down (2,048 rows: 2.13 -> 1.74 ms).
+TACTICS = {(34816, 5120): (1024, 24), (5120, 17408): (1536, 25), (6656, 19968): (2048, 24)}
 # (out_features, in_features) of an FP8 linear at FP8_ROWS rows: index into FlashInfer's cuBLASLt enumeration. The
 # 27B's projections (static activation scales), then Flash-Next's trunk (dynamic ones; with the GDN, attention and
 # hyper-connection mixer shapes, about 15 ms per 2K chunk).

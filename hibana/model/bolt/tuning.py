@@ -1,4 +1,4 @@
-"""Measured b12x A16 launch configurations for Bolt's projections at the CUDA graphs' row counts.
+"""Measured b12x A16 launch configurations for Bolt's and Muse Glimmer's projections at the CUDA graphs' row counts.
 
 b12x picks a heuristic configuration per call shape. Each entry here won a sweep of every valid A16 geometry (row
 tile, N tile 64/128, K tile 64/128/256, split-K 1/2/4/8) on one GB10: weights cycled past L2, timed as CUDA-graph
@@ -103,7 +103,66 @@ CONFIGS = {
     ('nvfp4', 4096, 24576, 16): (None, 128, 256, 1),  # 500 -> 267 us
     ('nvfp4', 4096, 24576, 28): (32, 64, 128, 8),  # 493 -> 290 us
     ('nvfp4', 4096, 24576, 32): (32, 64, 128, 8),  # 495 -> 297 us
+    # Muse Glimmer (model/muse), swept with the row tile left to b12x; from 128 rows the heuristic is the fastest. The
+    # 15-, 30- and 60-row entries (the drafter's head) are their neighbours' but for the measured lm_head at 15
+    # qkvg: [8704, 6656] nvfp4
+    ('nvfp4', 8704, 6656, 1): (None, 64, 256, 4),  # 165 -> 147 us
+    ('nvfp4', 8704, 6656, 2): (None, 64, 256, 8),  # 169 -> 142 us
+    ('nvfp4', 8704, 6656, 4): (None, 64, 256, 4),  # 165 -> 144 us
+    ('nvfp4', 8704, 6656, 8): (None, 64, 256, 4),  # 288 -> 147 us
+    ('nvfp4', 8704, 6656, 16): (None, 64, 256, 1),  # 168 -> 150 us
+    ('nvfp4', 8704, 6656, 32): (None, 64, 128, 1),  # 293 -> 168 us
+    ('nvfp4', 8704, 6656, 64): (None, 64, 128, 1),  # 300 -> 207 us
+    # o: [6656, 4096] nvfp4
+    ('nvfp4', 6656, 4096, 1): (None, 64, 128, 8),  # 91 -> 67 us
+    ('nvfp4', 6656, 4096, 2): (None, 64, 128, 8),  # 91 -> 67 us
+    ('nvfp4', 6656, 4096, 4): (None, 128, 128, 8),  # 90 -> 69 us
+    ('nvfp4', 6656, 4096, 8): (None, 64, 128, 8),  # 142 -> 68 us
+    ('nvfp4', 6656, 4096, 16): (None, 64, 128, 8),  # 91 -> 71 us
+    ('nvfp4', 6656, 4096, 32): (None, 64, 128, 2),  # 140 -> 80 us
+    ('nvfp4', 6656, 4096, 64): (None, 64, 128, 1),  # 160 -> 103 us
+    # lm_head: [202112, 6656] nvfp4
+    ('nvfp4', 202112, 6656, 1): (None, 64, 256, 8),  # 3784 -> 3122 us
+    ('nvfp4', 202112, 6656, 2): (None, 128, 256, 8),  # 3701 -> 3159 us
+    ('nvfp4', 202112, 6656, 4): (None, 64, 256, 4),  # 3844 -> 3211 us
+    ('nvfp4', 202112, 6656, 8): (None, 64, 256, 1),  # 6490 -> 3341 us
+    ('nvfp4', 202112, 6656, 15): (None, 64, 256, 1),  # 3811 -> 3386 us
+    ('nvfp4', 202112, 6656, 16): (None, 64, 256, 1),  # 3794 -> 3413 us
+    ('nvfp4', 202112, 6656, 32): (None, 128, 256, 1),  # 6641 -> 3602 us
+    ('nvfp4', 202112, 6656, 64): (None, 64, 128, 1),  # 6511 -> 4398 us
+    ('nvfp4', 202112, 6656, 30): (None, 128, 256, 1),
+    ('nvfp4', 202112, 6656, 60): (None, 64, 128, 1),
+    # draft 6656x33280: [6656, 33280] nvfp4
+    ('nvfp4', 6656, 33280, 1): (None, 64, 256, 8),  # 745 -> 553 us
+    ('nvfp4', 6656, 33280, 4): (None, 64, 256, 4),  # 744 -> 559 us
+    ('nvfp4', 6656, 33280, 8): (None, 64, 256, 4),  # 1127 -> 564 us
+    ('nvfp4', 6656, 33280, 16): (None, 64, 256, 4),  # 754 -> 574 us
+    ('nvfp4', 6656, 33280, 32): (None, 64, 128, 4),  # 1190 -> 656 us
+    ('nvfp4', 6656, 33280, 64): (None, 64, 128, 4),  # 1243 -> 789 us
+    # draft 2048x6656: [2048, 6656] nvfp4
+    ('nvfp4', 2048, 6656, 4): (None, 64, 128, 8),  # 61 -> 37 us
+    ('nvfp4', 2048, 6656, 16): (None, 64, 128, 8),  # 68 -> 39 us
+    ('nvfp4', 2048, 6656, 32): (None, 64, 128, 8),  # 68 -> 43 us
+    ('nvfp4', 2048, 6656, 64): (None, 64, 128, 2),  # 71 -> 57 us
+    # draft 39936x6656: [39936, 6656] nvfp4
+    ('nvfp4', 39936, 6656, 4): (None, 64, 256, 4),  # 754 -> 630 us
+    ('nvfp4', 39936, 6656, 16): (None, 64, 256, 1),  # 752 -> 689 us
+    ('nvfp4', 39936, 6656, 32): (None, 128, 256, 1),  # 1305 -> 727 us
+    ('nvfp4', 39936, 6656, 64): (None, 64, 128, 1),  # 1291 -> 886 us
+    # draft 4096x6656: [4096, 6656] nvfp4
+    ('nvfp4', 4096, 6656, 4): (None, 64, 128, 8),  # 128 -> 70 us
+    ('nvfp4', 4096, 6656, 16): (None, 64, 128, 8),  # 122 -> 72 us
+    ('nvfp4', 4096, 6656, 32): (None, 64, 128, 8),  # 119 -> 78 us
+    ('nvfp4', 4096, 6656, 64): (None, 64, 128, 1),  # 136 -> 102 us
+    # draft 6656x19968: [6656, 19968] nvfp4
+    ('nvfp4', 6656, 19968, 4): (None, 64, 256, 8),  # 458 -> 327 us
+    ('nvfp4', 6656, 19968, 16): (None, 64, 256, 4),  # 459 -> 346 us
+    ('nvfp4', 6656, 19968, 32): (None, 64, 128, 4),  # 703 -> 385 us
+    ('nvfp4', 6656, 19968, 64): (None, 64, 128, 1),  # 750 -> 487 us
 }
+# Muse Glimmer's draft projects the rows a round accepted, 1 to 16 of them: the entries of the swept counts between
+CONFIGS |= {('nvfp4', 6656, 33280, m): (None, 64, 256, 4) for m in range(1, 17)}
+CONFIGS |= {('nvfp4', 2048, 6656, m): (None, 64, 128, 8) for m in range(1, 17)}
 
 
 def config(recipe: str, n: int, k: int, rows: int) -> dict | None:

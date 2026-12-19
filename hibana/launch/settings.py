@@ -26,10 +26,11 @@ ALIASES = {"27b": "qwen38", "27B": "qwen38", "qwen38": "qwen38", "qwen3.8-27b": 
            "bolt": "bolt", "nemotron-bolt": "bolt",
            "inkling": "inkling", "inkling-2-mini": "inkling", "Inkling": "inkling",
            "qwen4": "qwen4", "qwen4-35b": "qwen4", "Qwen4": "qwen4", "35b": "qwen4", "35B": "qwen4",
-           "nemochonk": "nemochonk", "NemoChonk": "nemochonk", "nemochonk-95b": "nemochonk"}
-TARGET_CHOICES = ("27b", "flashnext", "nemotron", "bolt", "inkling", "qwen4", "nemochonk", "qwen38", "flash-next",
-                  "nemotron-super", "nemotron-bolt", "inkling-2-mini", "qwen4-35b", "35b", "nemochonk-95b")
-SERVED = ("27b", "flashnext", "nemotron", "bolt", "inkling", "qwen4", "nemochonk")  # one name per target, in the order `status`, `stop` and the clients look
+           "nemochonk": "nemochonk", "NemoChonk": "nemochonk", "nemochonk-95b": "nemochonk",
+           "muse": "muse", "muse-glimmer": "muse", "Muse": "muse"}
+TARGET_CHOICES = ("27b", "flashnext", "nemotron", "bolt", "inkling", "qwen4", "nemochonk", "muse", "qwen38", "flash-next",
+                  "nemotron-super", "nemotron-bolt", "inkling-2-mini", "qwen4-35b", "35b", "nemochonk-95b", "muse-glimmer")
+SERVED = ("27b", "flashnext", "nemotron", "bolt", "inkling", "qwen4", "nemochonk", "muse")  # one name per target, in the order `status`, `stop` and the clients look
 SERVE_HINT = "hibana serve " + ", ".join(SERVED[:-1]) + " or " + SERVED[-1]  # what to run when nothing is serving
 
 # What each target serves when nothing else says so (port, service, drafter: the HIBANA_* keys), and what the launcher
@@ -82,6 +83,10 @@ TARGET_SETTINGS = {
                   "w3_calibrated_only": True, "w3_required": True,
                   "w3_fallback": "HIBANA_W3_DECODE=0 to serve the FP8 trunk and MXFP4 experts instead",
                   "fp8_kv_only": True},
+    # Meta's DFlash2 draft (a block of 15 after the anchor), one Spark, text only. No layer is recurrent: verification
+    # keeps no state (snapshots)
+    "muse": {"HIBANA_SERVICE": "hibana-muse", "HIBANA_PORT": "30010", "HIBANA_PROPOSER": "dflash2", "HIBANA_SPEC": "15",
+             "HIBANA_VERIFY_STATE": "snapshots", "HIBANA_DRAFT": "pinned", "HIBANA_DRAFT_PRECISION": "bf16"},
 }
 # The recurrent-state formats each recurrence stores (HIBANA_SSM_STATE, cache/ssm_format.py): the per-window integer
 # formats on GDN and Mamba-2, Mamba-2's FP16 with stochastic rounding, and FP32 on GDP.
@@ -136,6 +141,18 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
         return nemotron_defaults(profile)
     if target == "nemochonk":
         return nemochonk_defaults(profile)
+    if target == "muse":
+        if profile not in PROFILE_NAMES:
+            raise ValueError(f"unknown serving profile {profile!r} (choose from {', '.join(PROFILE_NAMES)})")
+        # every profile verifies exactly on the checkpoint's weights; the full layers' K/V in NVFP4, as it was trained
+        p = {"HIBANA_W3_DECODE": "0", "HIBANA_ACCEPT_DEFAULT": "off", "HIBANA_ACCEPT_SOFT": "0", "HIBANA_DEVICE_ACCEPT": "0",
+             "HIBANA_MAX_BATCH": "4", "HIBANA_SSD": "0", "HIBANA_KV_FORMAT": "nvfp4"}
+        if profile == "throughput":
+            # past 64 verify rows the weight-only products are bound by compute: greedy / T 1.0 tok/s at 8 requests
+            # 204.7 / 190.9 with 15 drafts, 220.3 / 206.4 with 7, 194.6 / 186.9 with 5; at 16 272.1 / 261.6, 338.6 /
+            # 319.6, 332.1 / 319.0 (and 327.3 / 327.6 with 3). At 4 requests 15 and 7 are equal
+            p.update(HIBANA_MAX_BATCH="16", HIBANA_SPEC_DEPTHS="8:7,16:7")
+        return p
     if target == "inkling":
         if profile not in PROFILE_NAMES:
             raise ValueError(f"unknown serving profile {profile!r} (choose from {', '.join(PROFILE_NAMES)})")
@@ -422,7 +439,7 @@ def target_name(name: str | None) -> str:
     try:
         return ALIASES[name or "qwen38"]
     except KeyError:
-        raise ValueError(f"unknown target {name!r} (choose 27b, flashnext, nemotron, bolt, inkling, qwen4 or nemochonk)") from None
+        raise ValueError(f"unknown target {name!r} (choose 27b, flashnext, nemotron, bolt, inkling, qwen4, nemochonk or muse)") from None
 
 
 def model_config(name: str):
@@ -439,6 +456,8 @@ def model_config(name: str):
         from hibana.model.qwen4 import config as c
     elif name == "nemochonk":
         from hibana.model.nemochonk import config as c
+    elif name == "muse":
+        from hibana.model.muse import config as c
     else:
         from hibana.model import qwen38_config as c
     return c
@@ -730,6 +749,13 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
         _check(spec == 0 or proposer == "mtp", "NemoChonk drafts with its in-checkpoint MTP head (HIBANA_PROPOSER=mtp) or HIBANA_SPEC=0")
         _check(values.get("HIBANA_DRAFT_VOCAB", "0") == "0",
                "NemoChonk has no reduced draft vocabulary (HIBANA_DRAFT_VOCAB): its snapshot has no tokenizer.json to rank the ids by")
+    if name == "muse":
+        _check(spec == 0 or (proposer == "dflash2" and 1 <= spec <= 15), "Muse Glimmer drafts with DFlash2 (HIBANA_SPEC 1..15), or HIBANA_SPEC=0")
+        _check(values.get("HIBANA_VERIFY_STATE", "snapshots") == "snapshots", "Muse Glimmer verifies with HIBANA_VERIFY_STATE=snapshots (it has no recurrent state to reconstruct)")
+        _check(precision == "bf16", "Muse Glimmer's drafter serves its published NVFP4 weights with BF16 activations (HIBANA_DRAFT_PRECISION=bf16)")
+        _check(kv_format in ("nvfp4", "fp8", "sim-bf16"), "Muse Glimmer supports NVFP4 or FP8 KV in its full layers, or sim-bf16 for parity")
+        _check(values.get("HIBANA_W3_DECODE", "0") == "0", "Muse Glimmer has no 3-bit copies (HIBANA_W3_DECODE=0)")
+        _check(tp == 1, "Muse Glimmer serves on one Spark")
     _check(proposer in ("mtp", "dflash2", "dspark"), f"HIBANA_PROPOSER must be mtp, dflash2 or dspark (got {proposer!r})")
     _check(proposer != "dspark" or name == "inkling", "HIBANA_PROPOSER=dspark is Inkling's bundled drafter")
     _check(proposer != "mtp" or name != "inkling", "Inkling has no MTP head: HIBANA_PROPOSER=dspark or dflash2")

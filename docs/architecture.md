@@ -1,7 +1,7 @@
 # Engine architecture
 
-One GB10 (or two, tensor-parallel), five pinned targets (Qwen3.8-27B, Qwen3.8-Flash-Next and, on one Spark,
-Nemotron-3.5-Super, Bolt and Inkling-2-Mini), one target per process. The contracts between the parts are in [interfaces](interfaces.md).
+One GB10 (or two, tensor-parallel), eight pinned targets (Qwen3.8-27B, Qwen3.8-Flash-Next and, on one Spark,
+Nemotron-3.5-Super, Bolt, Inkling-2-Mini, Qwen4-35B-A3B, NemoChonk-Nano-95B and Muse-Glimmer-1.5-30B), one target per process. The contracts between the parts are in [interfaces](interfaces.md).
 
 ## Layout
 
@@ -15,7 +15,7 @@ engine/     loop (engine thread, request tickets) and scheduler (admission, chun
             config (EngineConfig), contracts, traces
 cache/      KV pool and sliding-window pool, state pool, radix prefix cache (GPU and SSD), request state, SSD tier and store, ledger,
             speculation memory budget
-model/      Qwen38 (the 27B) and its layers; flashnext/, nemotron/ (Super), bolt/ and inkling/; mtp.py (27B MTP head);
+model/      Qwen38 (the 27B) and its layers; flashnext/, nemotron/ (Super), bolt/, inkling/ and muse/; mtp.py (27B MTP head);
             parallel_draft.py (DFlash2 body); lilicorr.py (Bolt's LiLiCorr draft); draft_linear.py
 proposers/  factory; DFlash2 (parallel*), MTP (mtp*), Inkling's DSpark (dspark); draft heads (draft_head, draft_vocab)
 kernels/    dispatch (ops.py), attention planner, 3-bit GEMM and MoE, FP8 GEMV, fused Triton kernels, the RDMA
@@ -80,6 +80,10 @@ Inkling-2-Mini is outside the matrix: incoai's DFlash2 draft (all 7 verified) or
 relaxed greedy acceptance (top 2 within 0.5) and gated soft sampled acceptance in `fast` and `throughput`, the prefix
 cache with the SSD tier, text only, one Spark
 ([details](inkling.md)).
+
+Muse-Glimmer-1.5-30B is outside it too: Meta's DFlash2 draft (k=15), decode and verify graphs, exact arithmetic and
+acceptance in every profile, the prefix cache without the SSD tier, no constrained output, text only, one Spark
+([details](muse.md)).
 
 ## Repository boundaries
 

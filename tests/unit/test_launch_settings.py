@@ -560,3 +560,16 @@ def test_nemochonk_profiles_and_lm_head_resolution(env):
     # Clamping HIBANA_MAX_BATCH / HIBANA_SPEC updates HIBANA_SPEC_DEPTHS cleanly.
     capped = resolve(env, "nemochonk", "throughput", overrides={"HIBANA_MAX_BATCH": "8", "HIBANA_SPEC": "4"})
     assert capped.get("HIBANA_SPEC_DEPTHS") == "2:4,4:4,8:3"
+
+
+def test_muse_serves_its_dflash2_draft_exactly_with_nvfp4_kv(env):
+    for profile in ("exact", "fast", "throughput"):
+        s = resolve(env, "muse", profile)
+        assert (s.target, s.port, s.proposer, s.get("HIBANA_SPEC")) == ("muse", 30010, "dflash2", "15")
+        assert (s.get("HIBANA_KV_FORMAT"), s.get("HIBANA_VERIFY_STATE"), s.get("HIBANA_W3_DECODE")) == ("nvfp4", "snapshots", "0")
+        assert s.get("HIBANA_ACCEPT_DEFAULT") == "off" and float(s.get("HIBANA_ACCEPT_SOFT")) == 0  # no lossy option
+    for wrong in ({"HIBANA_PROPOSER": "mtp"}, {"HIBANA_W3_DECODE": "1"}, {"HIBANA_DRAFT_PRECISION": "fp8"}, {"HIBANA_VERIFY_STATE": "reconstruct"}):
+        with pytest.raises(ValueError, match="Muse"):
+            resolve({**env, **wrong}, "muse")
+    with pytest.raises(ValueError, match="Spark"):
+        resolve(env, "muse", tp=2)
