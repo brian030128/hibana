@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 
 import torch
-from .compression import CUDA_FLAGS
+from .compression import cuda_flags
 
 
 @lru_cache(maxsize=None)
@@ -18,7 +18,7 @@ def load_query_prep(build_directory=None):
         raise RuntimeError('QSA query prep is compiled only for SM121')
     module = tvm_ffi.cpp.load('qsa_query_fp32_rope',
         sources=str(Path(__file__).parent/'csrc/query_prep.cu'),
-        extra_cuda_cflags=CUDA_FLAGS,build_directory=str(build) if build is not None else None)
+        extra_cuda_cflags=cuda_flags(),build_directory=str(build) if build is not None else None)
     return QueryPrep(module)
 
 

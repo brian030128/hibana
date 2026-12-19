@@ -18,7 +18,7 @@ from pathlib import Path
 
 from hibana.distributed import div_even
 from hibana.engine.profile import DEFAULT_PROFILE, ServingProfile
-from hibana.hardware.gb10 import COMPUTE_CAPABILITY, GPU_NAME, MIN_DRIVER_MAJOR, MIN_TOTAL_MEMORY_KIB
+from hibana.hardware.gb10 import GPUS, MIN_DRIVER_MAJOR, MIN_TOTAL_MEMORY_KIB, supported
 
 
 @dataclass(frozen=True)
@@ -322,8 +322,8 @@ class Target:
                 raise RuntimeError("CUDA is not available")
             name = torch.cuda.get_device_name(0)
             cap = torch.cuda.get_device_capability(0)
-            if name != GPU_NAME or cap != COMPUTE_CAPABILITY:
-                raise RuntimeError(f"GPU must be {GPU_NAME} SM{COMPUTE_CAPABILITY}, found {name} {cap}")
+            if (name, cap) not in GPUS:
+                raise RuntimeError(f"GPU must be {supported()}, found {name} {cap}")
             report["gpu"] = name
             report["compute_capability"] = f"{cap[0]}.{cap[1]}"
             try:

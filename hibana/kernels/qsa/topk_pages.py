@@ -9,7 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import torch
-from .compression import CUDA_FLAGS
+from .compression import cuda_flags
 
 
 @lru_cache(maxsize=None)
@@ -22,7 +22,7 @@ def load_topk_pages(build_directory=None):
         build.mkdir(parents=True, exist_ok=True)
     module = tvm_ffi.cpp.load('qsa_topk_pages',
         sources=str(Path(__file__).parent/'csrc/topk_pages.cu'),
-        extra_cuda_cflags=CUDA_FLAGS, build_directory=str(build) if build is not None else None)
+        extra_cuda_cflags=cuda_flags(), build_directory=str(build) if build is not None else None)
     return TopkPages(module)
 
 

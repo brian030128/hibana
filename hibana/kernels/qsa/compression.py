@@ -9,8 +9,15 @@ import torch
 from .maintenance_plan import CompressionPlan
 
 
-CUDA_FLAGS = ['-std=c++20', '-O3', '-lineinfo', '--fmad=false',
-              '-gencode=arch=compute_121,code=sm_121']
+CUDA_FLAGS = ['-std=c++20', '-O3', '-lineinfo', '--fmad=false']
+
+
+def cuda_flags() -> list[str]:
+    """CUDA_FLAGS for the GPU's architecture, without the arch-specific features (`hardware.gb10.build_arch`, e.g.
+    12.1a -> sm_121)."""
+    from hibana.hardware.gb10 import build_arch
+    sm = build_arch().replace('.', '').rstrip('af')
+    return [*CUDA_FLAGS, f'-gencode=arch=compute_{sm},code=sm_{sm}']
 
 
 @lru_cache(maxsize=None)
@@ -24,7 +31,7 @@ def load_compressor(build_directory=None):
         raise RuntimeError('QSA key compression is compiled only for SM121')
     module = tvm_ffi.cpp.load('qsa_compress_fp32_rope',
         sources=str(Path(__file__).parent/'csrc/compression.cu'),
-        extra_cuda_cflags=CUDA_FLAGS, build_directory=str(build) if build is not None else None)
+        extra_cuda_cflags=cuda_flags(), build_directory=str(build) if build is not None else None)
     return Compressor(module)
 
 

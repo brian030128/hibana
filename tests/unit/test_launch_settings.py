@@ -369,6 +369,27 @@ def test_profile_depths_stay_within_a_lower_batch_limit(env):
 
 
 
+@pytest.mark.parametrize("gpu, ok", [("NVIDIA GB10, 12.1", True), ("NVIDIA Thor, 11.0", True),
+                                     ("NVIDIA GB10, 12.0", False), ("NVIDIA RTX PRO 6000, 12.0", False),
+                                     ("NVIDIA B200, 10.0", False)])
+def test_preflight_accepts_a_gb10_or_a_thor_alone(monkeypatch, gpu, ok):
+    import platform
+    import shutil
+    import subprocess
+    from types import SimpleNamespace as NS
+    from hibana.launch import preflight
+    monkeypatch.setattr(platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: NS(stdout=f"{gpu}, 580.95\n"))
+    monkeypatch.setattr(preflight, "meminfo", lambda: {"MemTotal": 128_000_000, "MemAvailable": 120_000_000})
+    monkeypatch.setattr(preflight.Path, "is_file", lambda self: True)
+    if ok:
+        assert preflight.check_host(floor_kib=0)["gpu"].startswith(gpu.split(",")[0])
+    else:
+        with pytest.raises(preflight.PreflightError, match="GPU must be NVIDIA GB10 .* or NVIDIA Thor"):
+            preflight.check_host(floor_kib=0)
+
+
 def test_preflight_fetches_the_targets_own_drafter(env):
     from hibana.launch.preflight import pinned_snapshots
     from hibana.model import qwen38_config

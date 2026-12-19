@@ -142,6 +142,8 @@ def test_routing_is_torch_topk(weights, moe, m):
     assert torch.equal(lat, fused[:, moe.experts:].bfloat16())
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
+                    reason="the small-call kernels use SM120's block-scaled MMA: GB10 only")
 @pytest.mark.parametrize("m,k,slots,steps", [(16, 22, None, 1), (12, 22, [5, 0, 9], 4), (8, 6, None, 1)])
 def test_small_router_routes_as_route_topk(weights, moe, m, k, slots, steps):
     """The small-call router kernel's own routing (and its padded rows, and a reduced k) is route_topk's, bitwise."""
@@ -155,6 +157,8 @@ def test_small_router_routes_as_route_topk(weights, moe, m, k, slots, steps):
     assert torch.equal(ids, ref_ids) and torch.equal(w, ref_w)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
+                    reason="b12x is SM120 CuTe: GB10 only")
 @pytest.mark.parametrize("m", [1, 9, 64, 600])
 def test_b12x_routed_matches_cutlass(weights, moe, m):
     """FlashInfer's b12x MoE (calls past 16 rows) on the checkpoint's tensors: the routed sum against

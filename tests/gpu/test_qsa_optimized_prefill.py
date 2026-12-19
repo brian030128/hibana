@@ -4,6 +4,9 @@ import torch
 from hibana.engine.config import EngineConfig,using
 from hibana.target import FLASHNEXT
 
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 1),
+                                reason="the optimized QSA prefill is built for SM121: GB10 only")
+
 @pytest.mark.parametrize('batch,length,prefix',[(1,4096,0),(2,4096,0),(1,2048,8192),(1,257,2049)])
 @pytest.mark.parametrize('backend', ['auto', 'optimized'])
 @torch.inference_mode()

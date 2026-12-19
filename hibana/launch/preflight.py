@@ -13,6 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from hibana.hardware.gb10 import GPUS, supported
 from hibana.launch import guard
 from hibana.launch.settings import TARGET_SETTINGS, Settings, model_config, soft_gate
 
@@ -33,11 +34,11 @@ def meminfo() -> dict[str, int]:
 
 
 def check_host(floor_kib: int | None = None) -> dict[str, str]:
-    """One NVIDIA GB10 (SM 12.1), driver 580+, about 128 GB unified memory, and the load's 24 GiB available above
+    """One NVIDIA GB10 (SM 12.1) or Jetson AGX Thor (SM 11.0), driver 580+, about 128 GB unified memory, and the load's 24 GiB available above
     the host floor (`floor_kib`, default `guard.floor_kib()`: 30 GiB in all at the default 6 GiB floor)."""
     need = LOAD_PEAK_KIB + (guard.floor_kib() if floor_kib is None else floor_kib)
     if platform.machine() != "aarch64":
-        raise PreflightError("host architecture must be aarch64 (a DGX Spark)")
+        raise PreflightError("host architecture must be aarch64 (a DGX Spark or Jetson AGX Thor)")
     if shutil.which("nvidia-smi") is None:
         raise PreflightError("nvidia-smi is not installed")
     rows = subprocess.run(["nvidia-smi", "--query-gpu=name,compute_cap,driver_version", "--format=csv,noheader,nounits"],
@@ -45,8 +46,8 @@ def check_host(floor_kib: int | None = None) -> dict[str, str]:
     if len(rows) != 1:
         raise PreflightError("exactly one NVIDIA GPU is required")
     name, cc, driver = (x.strip() for x in rows[0].split(","))
-    if name != "NVIDIA GB10" or cc != "12.1":
-        raise PreflightError(f"GPU must be NVIDIA GB10 SM 12.1 (found {name} {cc})")
+    if (name, tuple(map(int, cc.split(".")))) not in GPUS:
+        raise PreflightError(f"GPU must be {supported()} (found {name} {cc})")
     if int(driver.split(".")[0]) < 580:
         raise PreflightError("NVIDIA driver must be 580 or newer")
     mem = meminfo()
@@ -56,7 +57,7 @@ def check_host(floor_kib: int | None = None) -> dict[str, str]:
         raise PreflightError(f"at least {need // 2**20} GiB must be available before the model loads (have {mem['MemAvailable'] // 2**20} GiB); "
                              "something else is using the memory")
     if not Path("/usr/local/cuda/bin/nvcc").is_file():
-        raise PreflightError("the CUDA 13 toolkit is missing from /usr/local/cuda (DGX OS ships it): the GB10 kernels compile on first use")
+        raise PreflightError("the CUDA 13 toolkit is missing from /usr/local/cuda (DGX OS and JetPack ship it): the kernels compile on first use")
     return {"gpu": f"{name} (SM {cc}), driver {driver}",
             "memory": f"{mem['MemTotal'] // 2**20} GiB total, {mem['MemAvailable'] // 2**20} GiB available"}
 

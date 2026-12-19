@@ -12,7 +12,7 @@ from pathlib import Path
 
 import torch
 
-from .compression import CUDA_FLAGS
+from .compression import cuda_flags
 
 TILE = 64  # query rows per score block
 
@@ -22,7 +22,7 @@ def load_exact_scorer():
     """Compiled for SM121 (`supported`) on the first eager prefill that needs it, never inside a capture."""
     import tvm_ffi.cpp
     return tvm_ffi.cpp.load('qsa_score_exact', sources=str(Path(__file__).parent / 'csrc/score_exact.cu'),
-                            extra_cuda_cflags=CUDA_FLAGS)
+                            extra_cuda_cflags=cuda_flags())
 
 
 def supported(q: torch.Tensor, aux: torch.Tensor, ratio: int, budget: int) -> bool:

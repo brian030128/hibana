@@ -21,6 +21,8 @@ from functools import lru_cache
 
 import torch
 
+from hibana.hardware.gb10 import sm120
+
 # (out_features, in_features) of an NVFP4 linear: (fewest rows, tactic). The 27B's MLP gate/up and down projections.
 TACTICS = {(34816, 5120): (1024, 24), (5120, 17408): (1536, 25)}
 # (out_features, in_features) of an FP8 linear at FP8_ROWS rows: index into FlashInfer's cuBLASLt enumeration. The
@@ -33,8 +35,11 @@ FP8_ALGOS = {(10240, 5120): 2, (6144, 5120): 2, (5120, 6144): 2, (14336, 5120): 
 _fp8_checked: dict[tuple[int, int], bool] = {}
 
 
-def tactic(m: int, n: int, k: int) -> int | None:
-    """The tactic for an [m, k] x [k, n] FP4 GEMM, or None for FlashInfer's default."""
+def tactic(m: int, n: int, k: int, device: torch.device) -> int | None:
+    """The tactic for an [m, k] x [k, n] FP4 GEMM, or None for FlashInfer's default. The tactics index the SM120
+    module's list: off GB10 the default stays."""
+    if not sm120(device.index):
+        return None
     rule = TACTICS.get((n, k))
     return rule[1] if rule is not None and m >= rule[0] else None
 
@@ -66,7 +71,7 @@ def fp8_gemm(x_q: torch.Tensor, weight: torch.Tensor, scale_a: torch.Tensor, sca
     """x_q [M, K] @ weight [N, K]^T in FP8 with per-tensor scales, BF16 out, through the chosen cuBLASLt algorithm;
     None for torch._scaled_mm."""
     n, k = weight.shape
-    algo = FP8_ALGOS.get((n, k))
+    algo = FP8_ALGOS.get((n, k)) if sm120(x_q.device.index) else None  # measured on GB10's enumeration
     if algo is None or x_q.shape[0] != FP8_ROWS or _fp8_checked.get((n, k)) is False:
         return None
     from flashinfer.gemm.gemm_base import DEFAULT_WORKSPACE_SIZE, _get_cache_buf

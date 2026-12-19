@@ -72,8 +72,19 @@ def _child_env(arch: str) -> dict:
 
 def start(target, cfg, tp_size: int = 1) -> None:
     """Compile what `needed` lists, each in a child process, while the caller loads the weights."""
-    for loader in needed(target, cfg, tp_size):
-        thread = threading.Thread(target=_build, args=(loader, cfg.cuda_arch), name=f"build {loader.__module__}", daemon=True)
+    loaders = needed(target, cfg, tp_size)
+    if not loaders:
+        return
+    arch = cfg.cuda_arch
+    if not arch:
+        import torch
+        from hibana.hardware.gb10 import cuda_arch
+        arch = cuda_arch(torch.cuda.current_device())
+    if not arch.startswith("12."):  # SM120's block-scaled MMA, never called off it (`nvfp4_moe.supports`, Nemotron's small_rows)
+        from hibana.kernels import nemotron_moe, nvfp4_moe
+        loaders = [x for x in loaders if x not in (nemotron_moe._module, nvfp4_moe._module)]
+    for loader in loaders:
+        thread = threading.Thread(target=_build, args=(loader, arch), name=f"build {loader.__module__}", daemon=True)
         thread.start()
         _builds.append(thread)
 

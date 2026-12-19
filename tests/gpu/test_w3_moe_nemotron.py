@@ -178,6 +178,8 @@ def test_block_with_3bit_experts(block1, m):
     assert float(cos) > 0.98
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
+                    reason="the small-call kernels use SM120's block-scaled MMA: GB10 only")
 @pytest.mark.parametrize("m,mode", [(1, "decode"), (4, "decode"), (8, "verify"), (16, "verify")])
 def test_small_calls_with_3bit_experts(block1, m, mode):
     """Calls of at most 16 rows keep the small-call kernels around w3_moe (router|fc1 GEMV and routing, shared expert,
