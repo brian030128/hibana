@@ -618,7 +618,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             raise InvalidRequest(f"prompt is too long: {len(ids)} tokens > {limit - 1} maximum")
         if isinstance(max_tokens, (int, float)) and not isinstance(max_tokens, bool):
             max_tokens = min(max_tokens, limit - len(ids))  # clients size max_tokens for a larger window
-        sampling = {k: body[k] for k in ("temperature", "top_p", "top_k", "trace", "accept_top_k", "accept_margin", "accept_soft") if k in body}
+        sampling = {k: body[k] for k in ("temperature", "top_p", "top_k", "min_p", "trace", "accept_top_k", "accept_margin", "accept_soft") if k in body}
         # Anthropic's default temperature. top_p 0.95 and top_k 20 are Hibana's defaults, not every checkpoint's
         # generation_config: the fused sampled verify needs a top_k. Claude Code sends no sampling fields; greedy
         # thinking looped to max_tokens in its sessions.

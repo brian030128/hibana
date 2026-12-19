@@ -487,7 +487,7 @@ class ParallelProposer:
             from hibana.kernels.draft_selection import sampled_lattice
             w = candidates.shape[-1]
             params = sampling_rng.rows("lattice-params", [[max(r.params.temperature, 1e-6), r.params.top_k if 0 < r.params.top_k < w else 0,
-                                                           r.params.top_p, float(r.params.greedy)] for r in requests], torch.float32, device)
+                                                           r.params.top_p, float(r.params.greedy), r.params.min_p] for r in requests], torch.float32, device)
             rng = sampling_rng.rows("lattice-rng", [[r.rng_seed, o] for r, o in zip(requests, sampling_rng.offsets(requests, sampling_rng.DRAFT))],
                                     torch.int64, device)
             tokens_s, laws = sampled_lattice(candidates, scores, params, rng)

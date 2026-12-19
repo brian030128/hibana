@@ -83,7 +83,9 @@ class AcceptGraphs:
         else:
             law = proposal.probabilities is None and proposal.support is None
         return (self.sampled and law
-                and all(not r.params.greedy and 0 < r.params.top_k <= SAMPLED_TOP_K and r.params.constraint is None
+                and all(not r.params.greedy
+                        and ((0 < r.params.top_k <= SAMPLED_TOP_K) or (r.params.top_k <= 0 and r.params.min_p > 0))
+                        and r.params.constraint is None
                         and (r.params.ignore_eos or len(r.params.stop_token_ids) <= MAX_STOPS) for r in requests))
 
     def _static(self, b: int) -> dict:
@@ -207,7 +209,8 @@ class AcceptGraphs:
             hr.zero_()
             for i, (r, o) in enumerate(zip(reqs, sampling_rng.offsets(reqs, sampling_rng.VERIFY))):
                 p = r.params
-                hp[i, 0], hp[i, 1], hp[i, 2] = max(p.temperature, 1e-6), float(p.top_k), p.top_p
+                hp[i, 0], hp[i, 1], hp[i, 2] = max(p.temperature, 1e-6), float(p.top_k if p.top_k > 0 else 0), p.top_p
+                hp[i, 7] = float(p.min_p)
                 if p.relaxed:
                     hp[i, 3] = 1.0
                     hp[i, 4], hp[i, 5], hp[i, 6], hp[i, 7] = gate_slots(p)

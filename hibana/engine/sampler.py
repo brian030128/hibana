@@ -24,6 +24,7 @@ class SamplingParams:
     temperature: float = 0.0
     top_k: int = 20
     top_p: float = 0.95
+    min_p: float = 0.0
     seed: int | None = None
     stop_token_ids: tuple[int, ...] | None = None  # None: the served target's (`Target.stop_token_ids`, Executor.admit)
     ignore_eos: bool = False
@@ -56,6 +57,7 @@ class SamplingParams:
         for name, value, valid in (
             ("temperature", self.temperature, lambda x: x >= 0),
             ("top_p", self.top_p, lambda x: 0 < x <= 1),
+            ("min_p", self.min_p, lambda x: 0 <= x <= 1),
         ):
             if type(value) not in (int, float) or not math.isfinite(value) or not valid(value):
                 raise InvalidRequest(f"invalid {name}: {value!r}")
@@ -164,6 +166,9 @@ class Sampler:
                 kth = row.topk(p.top_k).values[-1]
                 row = torch.where(row < kth, torch.full_like(row, float("-inf")), row)
             probs = torch.softmax(row, dim=-1)
+            if p.min_p > 0.0:
+                probs = torch.where(probs >= p.min_p * probs.amax(), probs, torch.zeros_like(probs))
+                probs = probs / probs.sum()
             if 0.0 < p.top_p < 1.0:
                 sorted_probs, sorted_idx = probs.sort(descending=True)
                 cum = sorted_probs.cumsum(dim=-1)
