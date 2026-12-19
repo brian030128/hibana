@@ -136,10 +136,22 @@ class Target:
     vision_tower: str = "qwen_vision"
     # Ranks sharing each KV head when tensor-parallel size exceeds num_kv_heads (e.g. Flash-Next 2 KV heads at TP=4).
     kv_head_repeat: int = 1
+    # Per-block FFN kind ("none" | "dense" | "moe") when blocks carry heterogeneous FFNs (NemoChonk).
+    ffn_layer_types: tuple[str, ...] = ()
+    # Householder updates per token in Gated Delta Product (1 for GDN, 3 for NemoChonk GDP).
+    linear_num_householder: int = 1
+    # A layer's K and V of a token as one packed row of this many bytes (0: separate K and V tensors), its packed
+    # index row (0: a raw and a compressed BF16 key), and whether attention plans through FlashInfer.
+    kv_row_bytes: int = 0
+    index_row_bytes: int = 0
+    use_flashinfer: bool = True
 
     def __post_init__(self):
         if len(self.layer_types) != self.num_layers or any(t not in ("full_attention", "linear_attention", "moe") for t in self.layer_types):
             raise ValueError("layer_types must name every layer as full_attention, linear_attention or moe")
+        if self.ffn_layer_types and (len(self.ffn_layer_types) != self.num_layers
+                                     or any(t not in ("none", "dense", "moe") for t in self.ffn_layer_types)):
+            raise ValueError("ffn_layer_types must name every layer as none, dense or moe")
 
     def shard(self, size: int) -> Target:
         """One tensor-parallel rank's share of `size`: attention and linear-attention heads and the MLP widths
@@ -178,13 +190,13 @@ class Target:
 
     @property
     def kv_bytes_per_token(self) -> int:
-        kv = 2 * self.num_kv_heads * self.head_dim * self.kv_bytes_per_element * len(self.attention_layer_ids)
-        return kv + self.index_bytes_per_token
+        per_layer = self.kv_row_bytes or (2 * self.num_kv_heads * self.head_dim * self.kv_bytes_per_element)
+        return per_layer * len(self.attention_layer_ids) + self.index_bytes_per_token
 
     def split_kv_bytes(self, element_bytes: int | None = None) -> tuple[int, int]:
         """(full, window) K/V bytes a token holds with the window layers in their own pool: the full layers' with the
         index keys, and the window layers'. `element_bytes` defaults to the FP8 pool's."""
-        per_layer = 2 * self.num_kv_heads * self.head_dim * (element_bytes or self.kv_bytes_per_element)
+        per_layer = self.kv_row_bytes or 2 * self.num_kv_heads * self.head_dim * (element_bytes or self.kv_bytes_per_element)
         window = per_layer * len(self.window_layer_ids)
         return per_layer * len(self.attention_layer_ids) - window + self.index_bytes_per_token, window
 
@@ -196,12 +208,19 @@ class Target:
 
     @property
     def index_bytes_per_token(self) -> int:
-        """A sparse-attention indexer keeps a raw and a compressed BF16 index key per token and layer."""
-        return 2 * self.indexer_head_dim * 2 * len(self.attention_layer_ids) if self.indexer_budget else 0
+        """A sparse-attention indexer keeps a raw and a compressed BF16 index key per token and layer (or `index_row_bytes` when packed)."""
+        if not self.indexer_budget:
+            return 0
+        per_layer = self.index_row_bytes or (2 * self.indexer_head_dim * 2)
+        return per_layer * len(self.attention_layer_ids)
 
     @property
     def conv_dim(self) -> int:
-        return 2 * self.linear_num_key_heads * self.linear_key_head_dim + self.linear_num_value_heads * self.linear_value_head_dim
+        key_dim = self.linear_num_key_heads * self.linear_key_head_dim
+        value_dim = self.linear_num_value_heads * self.linear_value_head_dim
+        if self.linear_num_householder > 1:
+            return key_dim + self.linear_num_householder * (key_dim + value_dim)
+        return 2 * key_dim + value_dim
 
     @property
     def conv_state_len(self) -> int:
@@ -236,11 +255,17 @@ class Target:
 
     def tokenizer(self, snap: Path):
         """The snapshot's tokenizer as this target serves it (its tokenizer folder, protocol tags decoded as text)."""
+        if self.family == "nemochonk":
+            from hibana.model.nemochonk.tokenizer import TekkenTokenizer
+            return TekkenTokenizer(snap / self.tokenizer_dir, self.text_tokens)
         from hibana.tokenizer import SnapshotTokenizer
         return SnapshotTokenizer(snap / self.tokenizer_dir, self.text_tokens)
 
     def chat_template(self, snap: Path):
         """The snapshot's chat template as this target renders it (its variables, chat format and effort levels)."""
+        if self.family == "nemochonk":
+            from hibana.model.nemochonk.tokenizer import MistralChatTemplate
+            return MistralChatTemplate(snap / self.tokenizer_dir, self.template_efforts)
         from hibana.api.chat_template import ChatTemplate
         return ChatTemplate(snap / self.tokenizer_dir, self.template_defaults, self.chat_format, self.template_efforts)
 
@@ -249,7 +274,13 @@ class Target:
         root = self.cache_root(cache_dir)
         for base in (root, root / "hub"):
             snap = base / self.model_cache_key / "snapshots" / self.model_revision
-            if (snap / "config.json").is_file() and (snap / "model.safetensors.index.json").is_file():
+            if self.family == "nemochonk":
+                ok = ((snap / "params.json").is_file()
+                      and (snap / "tekken.json").is_file()
+                      and (snap / "consolidated.safetensors.index.json").is_file())
+            else:
+                ok = (snap / "config.json").is_file() and (snap / "model.safetensors.index.json").is_file()
+            if ok:
                 return snap
         raise FileNotFoundError(f"pinned snapshot {self.model_revision} not found under {root}")
 
@@ -262,6 +293,9 @@ class Target:
             return check_config(self, snap)
         if self.family == "inkling":
             from hibana.model.inkling.config import check_config
+            return check_config(self, snap)
+        if self.family == "nemochonk":
+            from hibana.model.nemochonk.config import check_config
             return check_config(self, snap)
         cfg = json.loads((snap / "config.json").read_text())
         text = cfg["text_config"]
@@ -297,7 +331,7 @@ class Target:
         return cfg
 
     def layer_types_of(self, cfg: dict) -> list[str]:
-        if self.family in ("nemotron", "inkling"):  # `check_config` matched the block pattern
+        if self.family in ("nemotron", "inkling", "nemochonk"):  # `check_config` matched the block pattern
             return list(self.layer_types)
         types = cfg["text_config"]["layer_types"]
         if tuple(types) != self.layer_types:
@@ -493,8 +527,39 @@ def _qwen4() -> Target:
                    draft_pins=tuple((name, *pin) for name, pin in c.DRAFT_PINS.items()))
 
 
+def _nemochonk() -> Target:
+    from hibana.model.nemochonk import config as c
+    return Target(
+        name="nemochonk", family="nemochonk",
+        model_id=c.MODEL_ID, model_revision=c.MODEL_REVISION, model_cache_key=c.MODEL_CACHE_KEY,
+        architecture=c.MODEL_ARCHITECTURE, hidden_size=c.HIDDEN_SIZE, intermediate_size=c.INTERMEDIATE_SIZE,
+        num_layers=c.NUM_LAYERS, layer_types=c.LAYER_TYPES, ffn_layer_types=c.FFN_LAYER_TYPES,
+        num_attention_heads=c.NUM_ATTENTION_HEADS, num_kv_heads=c.NUM_KV_HEADS, head_dim=c.HEAD_DIM,
+        partial_rotary_factor=0.0, rope_theta=0.0,
+        linear_num_key_heads=c.LINEAR_NUM_KEY_HEADS, linear_num_value_heads=c.LINEAR_NUM_VALUE_HEADS,
+        linear_key_head_dim=c.LINEAR_KEY_HEAD_DIM, linear_value_head_dim=c.LINEAR_VALUE_HEAD_DIM,
+        linear_conv_kernel=c.LINEAR_CONV_KERNEL, linear_num_householder=c.LINEAR_NUM_HOUSEHOLDER,
+        vocab_size=c.VOCAB_SIZE, rms_norm_eps=c.RMS_NORM_EPS,
+        max_position_embeddings=c.MAX_POSITION_EMBEDDINGS, nvfp4_group_size=c.NVFP4_GROUP_SIZE,
+        weight_load_peak_bytes=c.WEIGHT_LOAD_PEAK_BYTES,
+        prefill_chunk=c.PREFILL_CHUNK, solo_prefill_chunk=c.SOLO_PREFILL_CHUNK,
+        num_experts=c.NUM_EXPERTS, experts_per_token=c.EXPERTS_PER_TOKEN,
+        moe_intermediate_size=c.MOE_INTERMEDIATE_SIZE,
+        shared_expert_intermediate_size=c.SHARED_EXPERT_INTERMEDIATE_SIZE,
+        moe_latent_size=c.MOE_LATENT_SIZE, routed_scaling_factor=c.ROUTED_SCALING_FACTOR,
+        indexer_budget=c.INDEXER_BUDGET, indexer_n_heads=c.INDEXER_N_HEADS, indexer_head_dim=c.INDEXER_HEAD_DIM,
+        mtp_layers=c.MTP_LAYERS, stop_token_ids=c.STOP_TOKEN_IDS,
+        recurrence="gdp", mtp_prefix=c.MTP_PREFIX, first_text_token=c.FIRST_TEXT_TOKEN,
+        kv_formats=("fp8",), chat_format="mistral",
+        kv_row_bytes=c.PACKED_KV_ROW_BYTES, index_row_bytes=c.PAGE_AUX_BYTES, use_flashinfer=False,
+        w3_repo=c.W3_REPO, w3_revision=c.W3_REVISION,
+        template_efforts=tuple(c.TEMPLATE_EFFORTS.items()), text_tokens=c.TEXT_TOKENS,
+    )
+
+
 QWEN4 = _qwen4()
-TARGETS: dict[str, Target] = {t.name: t for t in (QWEN38, FLASHNEXT, NEMOTRON, NEMOTRON_BOLT, INKLING, QWEN4)}
+NEMOCHONK = _nemochonk()
+TARGETS: dict[str, Target] = {t.name: t for t in (QWEN38, FLASHNEXT, NEMOTRON, NEMOTRON_BOLT, INKLING, QWEN4, NEMOCHONK)}
 DEFAULT_TARGET = QWEN38
 
 
@@ -519,6 +584,8 @@ def load_model(target: Target, snap: Path, **kwargs):
         from hibana.model.nemotron.model import Nemotron as cls
     elif target.family == "inkling":
         from hibana.model.inkling.model import Inkling as cls
+    elif target.family == "nemochonk":
+        from hibana.model.nemochonk.model import load_nemochonk as cls
     else:
         raise ValueError(f"no loader for target {target.name!r}")
     from hibana.distributed import get_tp_info
@@ -526,6 +593,8 @@ def load_model(target: Target, snap: Path, **kwargs):
     from hibana.kernels import builds
     builds.start(target, current(), get_tp_info().size)  # compile the first-use kernels while the weights load
     from hibana.weights.safetensors import snapshot_identity
+    if target.family == "nemochonk":  # a Mistral snapshot: params.json and the consolidated shards
+        from hibana.weights.mistral import snapshot_identity
     model = cls(snap, target=target, **kwargs)
     model.weights_identity = snapshot_identity(snap)
     return model

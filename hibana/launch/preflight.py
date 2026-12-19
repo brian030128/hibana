@@ -32,10 +32,17 @@ def meminfo() -> dict[str, int]:
     return out
 
 
-def check_host(floor_kib: int | None = None) -> dict[str, str]:
-    """One NVIDIA GB10 (SM 12.1), driver 580+, about 128 GB unified memory, and the load's 24 GiB available above
-    the host floor (`floor_kib`, default `guard.floor_kib()`: 30 GiB in all at the default 6 GiB floor)."""
-    need = LOAD_PEAK_KIB + (guard.floor_kib() if floor_kib is None else floor_kib)
+def load_peak_kib(target: str) -> int:
+    """The MemAvailable a target's streaming load takes, in KiB: NemoChonk's own peak, `LOAD_PEAK_KIB` for the rest."""
+    if target == "nemochonk":
+        return model_config(target).WEIGHT_LOAD_PEAK_BYTES // 1024
+    return LOAD_PEAK_KIB
+
+
+def check_host(floor_kib: int | None = None, peak_kib: int | None = None) -> dict[str, str]:
+    """One NVIDIA GB10 (SM 12.1), driver 580+, about 128 GB unified memory, and the target's load headroom above
+    the host floor (`floor_kib`, default `guard.floor_kib()`)."""
+    need = (LOAD_PEAK_KIB if peak_kib is None else peak_kib) + (guard.floor_kib() if floor_kib is None else floor_kib)
     if platform.machine() != "aarch64":
         raise PreflightError("host architecture must be aarch64 (a DGX Spark)")
     if shutil.which("nvidia-smi") is None:
@@ -63,9 +70,15 @@ def check_host(floor_kib: int | None = None) -> dict[str, str]:
 
 
 def snapshot_dir(cache: Path, repo: str, revision: str) -> Path | None:
-    """The complete pinned snapshot (config.json and every weight file its index names) under cache or cache/hub."""
+    """The complete pinned snapshot (HF `config.json` or Mistral `params.json` + `tekken.json`) under cache or cache/hub."""
     for root in (cache, cache / "hub"):
         d = root / f"models--{repo.replace('/', '--')}" / "snapshots" / revision
+        if (d / "params.json").is_file() and (d / "tekken.json").is_file():
+            index = d / "consolidated.safetensors.index.json"
+            if index.is_file():
+                files = set(json.loads(index.read_text())["weight_map"].values())
+                if all((d / f).is_file() for f in files):
+                    return d
         index = d / "model.safetensors.index.json"
         files = set(json.loads(index.read_text())["weight_map"].values()) if index.is_file() else {"model.safetensors"}
         if (d / "config.json").is_file() and all((d / f).is_file() for f in files):

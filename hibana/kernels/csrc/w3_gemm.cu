@@ -652,6 +652,7 @@ struct FlashNextShape {
   static constexpr int H = 2560, I = 640, TOPK = 10;
   static constexpr bool GATED = true;  // fc1 rows: up and gate (2 I), h = silu(gate) * up
   static constexpr bool SOFTCAP = false;
+  static constexpr float CLAMP = 0.f;
   static constexpr int N1 = 2 * I;      // fc1 rows per expert
 };
 // Inkling 2 Mini: gated, h = 4 tanh(g / 4) * sigmoid(g) * 25 tanh(u / 25) in FP32, then BF16 (model/inkling/moe.py);
@@ -660,7 +661,7 @@ struct InklingShape {
   static constexpr int H = 2304, I = 1152, TOPK = 8;
   static constexpr bool GATED = true;
   static constexpr bool SOFTCAP = true;
-  static constexpr float GATE_CAP = 4.f, UP_CAP = 25.f;
+  static constexpr float GATE_CAP = 4.f, UP_CAP = 25.f, CLAMP = 0.f;
   static constexpr int N1 = 2 * I;
 };
 // Qwen4-35B-A3B: Flash-Next's gated experts at H 2048, I 512, top 8 of 256.
@@ -668,12 +669,22 @@ struct Qwen4Shape {
   static constexpr int H = 2048, I = 512, TOPK = 8;
   static constexpr bool GATED = true;
   static constexpr bool SOFTCAP = false;
+  static constexpr float CLAMP = 0.f;
   static constexpr int N1 = 2 * I;
 };
 struct NemotronShape {
   static constexpr int H = 1024, I = 2688, TOPK = 22;
   static constexpr bool GATED = false;  // fc1 rows: up alone (I), h = relu(up)^2
   static constexpr bool SOFTCAP = false;
+  static constexpr float CLAMP = 0.f;
+  static constexpr int N1 = I;
+};
+// NemoChonk-Nano-95B: non-gated latent experts, H 768, I 4096, top 10 of 512, h = relu(bf16(16 * tanh(up / 16)))^2.
+struct NemoChonkShape {
+  static constexpr int H = 768, I = 4096, TOPK = 10;
+  static constexpr bool GATED = false;
+  static constexpr bool SOFTCAP = false;
+  static constexpr float CLAMP = 16.f;
   static constexpr int N1 = I;
 };
 // plan words: D, the expert of each slot, the slot starts (D + 1 of them)
@@ -702,6 +713,7 @@ struct Params {
   __nv_bfloat16* out;
   uint32_t lut_lo, lut_hi;    // fc1's codebook (two PRMT sources)
   uint32_t lut2_lo, lut2_hi;  // fc2's (the same as fc1's unless the layer's fc2 has its own)
+  const int64_t *fc1_luts, *fc2_luts;  // optional [e_n] per-expert codebook LUTs (null: uniform lut/lut2)
   int M;
   int topk;       // experts per row: ids and weights are [M, topk], 1 <= topk <= S::TOPK
   uint32_t row_magic;  // pair q's row is q / topk = __umulhi(q, row_magic) (row_of): no runtime division in the passes
@@ -897,7 +909,13 @@ __device__ __forceinline__ void pass(const Params& p, float (*hsm)[kPass + 1], S
                                      WStage* ws = nullptr) {
   constexpr int kH = S::H, kI = S::I;
   constexpr int N = FC1 ? S::N1 : kH, K = FC1 ? kH : kI, KC = K / kChunk, XT = STAGED ? 1 : MT;
-  const uint32_t lut_lo = FC1 ? p.lut_lo : p.lut2_lo, lut_hi = FC1 ? p.lut_hi : p.lut2_hi;
+  uint32_t lut_lo = FC1 ? p.lut_lo : p.lut2_lo, lut_hi = FC1 ? p.lut_hi : p.lut2_hi;
+  const int64_t* eluts = FC1 ? p.fc1_luts : p.fc2_luts;
+  if (eluts != nullptr) {
+    const uint64_t elut = static_cast<uint64_t>(__ldg(eluts + e));
+    lut_lo = static_cast<uint32_t>(elut & 0xFFFFFFFFu);
+    lut_hi = static_cast<uint32_t>(elut >> 32);
+  }
   static_assert(MT * 16 <= R && R <= kWarps * 32, "a pass stages at most one row per thread");
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, tid = threadIdx.x;
   const uint8_t* xbase = FC1 ? p.xq : p.hq;
@@ -1078,7 +1096,10 @@ __device__ __forceinline__ void pass(const Params& p, float (*hsm)[kPass + 1], S
         for (int nt = 0; nt < 4; ++nt)
 #pragma unroll
           for (int i = 0; i < 2; ++i) {
-            const float u = fmaxf(bf16r(acc[mt][nt][2 * half + i] * rs[nt * 8 + 2 * t + i]), 0.f);
+            float u = acc[mt][nt][2 * half + i] * rs[nt * 8 + 2 * t + i];
+            if constexpr (S::CLAMP > 0.f) u = bf16r(S::CLAMP * tanhf(u * (1.f / S::CLAMP)));
+            else u = bf16r(u);
+            u = fmaxf(u, 0.f);
             h[nt][i] = bf16r(u * u);
             amax = fmaxf(amax, h[nt][i]);
           }
@@ -1225,7 +1246,7 @@ template <class S>
 torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, torch::Tensor order,
                   torch::Tensor planes13, torch::Tensor scales13, torch::Tensor row13,
                   torch::Tensor planes2, torch::Tensor scales2, torch::Tensor row2, int64_t lut, int64_t lut2, int64_t e_lo,
-                  int64_t wide_rows, int64_t pairs) {
+                  int64_t wide_rows, int64_t pairs, torch::Tensor fc1_luts, torch::Tensor fc2_luts) {
   constexpr int kH = S::H, kI = S::I, kN1 = S::N1;
   const int M = x.size(0), topk = ids.dim() == 2 ? ids.size(1) : 0, P = M * topk;
   TORCH_CHECK(ids.dim() == 2 && ids.dtype() == at::kInt && ids.is_contiguous() && ids.size(0) == M && topk >= 1 && topk <= S::TOPK,
@@ -1240,6 +1261,17 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
   TORCH_CHECK(planes13.numel() == E * kN1 * kH * 3 / 32 && planes2.numel() == E * kH * kI * 3 / 32, "expert planes");
   TORCH_CHECK(scales13.numel() == E * kN1 * kH / 32 && scales2.numel() == E * kH * kI / 32, "expert scales");
   TORCH_CHECK(row13.numel() == E * kN1 && row2.numel() == E * kH, "row scales");
+  const bool has_fc1_luts = fc1_luts.numel() > 0, has_fc2_luts = fc2_luts.numel() > 0;
+  if (has_fc1_luts) {
+    TORCH_CHECK(fc1_luts.is_cuda() && fc1_luts.device() == x.device() && fc1_luts.dtype() == at::kLong &&
+                fc1_luts.is_contiguous() && fc1_luts.numel() == E,
+                "fc1_luts must be empty or contiguous CUDA int64 [E] on x's device");
+  }
+  if (has_fc2_luts) {
+    TORCH_CHECK(fc2_luts.is_cuda() && fc2_luts.device() == x.device() && fc2_luts.dtype() == at::kLong &&
+                fc2_luts.is_contiguous() && fc2_luts.numel() == E,
+                "fc2_luts must be empty or contiguous CUDA int64 [E] on x's device");
+  }
   // the passes address a staged row as a 32-bit byte offset (rows x H into xq, pairs x I into hq)
   TORCH_CHECK(static_cast<int64_t>(M) * kH < (int64_t{1} << 32) && static_cast<int64_t>(P) * kI < (int64_t{1} << 32),
               "too many rows or pairs for one call");
@@ -1266,7 +1298,9 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
            bf16_pairs ? (__nv_bfloat16*)yb.data_ptr() : nullptr,
            (__nv_bfloat16*)out.data_ptr(),
            static_cast<uint32_t>(lut & 0xFFFFFFFFu), static_cast<uint32_t>(static_cast<uint64_t>(lut) >> 32),
-           static_cast<uint32_t>(lut2 & 0xFFFFFFFFu), static_cast<uint32_t>(static_cast<uint64_t>(lut2) >> 32), M, topk,
+           static_cast<uint32_t>(lut2 & 0xFFFFFFFFu), static_cast<uint32_t>(static_cast<uint64_t>(lut2) >> 32),
+           has_fc1_luts ? (const int64_t*)fc1_luts.data_ptr() : nullptr,
+           has_fc2_luts ? (const int64_t*)fc2_luts.data_ptr() : nullptr, M, topk,
            topk == 1 ? 0u : static_cast<uint32_t>(0xFFFFFFFFu / topk + 1), static_cast<int>(e_lo), static_cast<int>(E), sort};
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
   // Nemotron's decode calls chain their four launches (and the small-call kernels around them, `nemotron_moe.cu`) by
@@ -1380,7 +1414,7 @@ std::vector<torch::Tensor> quant_groups(torch::Tensor x) {
 torch::Tensor w3_moe(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, torch::Tensor order,
                      torch::Tensor planes13, torch::Tensor scales13, torch::Tensor row13,
                      torch::Tensor planes2, torch::Tensor scales2, torch::Tensor row2, int64_t lut, int64_t lut2, int64_t e_lo,
-                     int64_t wide_rows, int64_t pairs) {
+                     int64_t wide_rows, int64_t pairs, torch::Tensor fc1_luts, torch::Tensor fc2_luts) {
   using namespace moe;
   TORCH_CHECK(x.dim() == 2 && x.size(0) >= 1, "w3_moe: x must be [M, H] with M >= 1");
   TORCH_CHECK(pairs >= 0 && pairs <= 3, "pairs: 0 (the sum), 1 (FP32 pairs), 2 (BF16 pairs) or 3 (the sum of BF16 pairs)");
@@ -1388,13 +1422,15 @@ torch::Tensor w3_moe(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, 
   TORCH_CHECK(planes13.dim() >= 2 && row13.dim() == 2, "experts: planes [E, N/32, ...], row scales [E, N]");
   const int64_t width = x.size(1), fc1 = row13.size(1);
   if (width == FlashNextShape::H && fc1 == FlashNextShape::N1)
-    return run<FlashNextShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs);
+    return run<FlashNextShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs, fc1_luts, fc2_luts);
   if (width == InklingShape::H && fc1 == InklingShape::N1)
-    return run<InklingShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs);
+    return run<InklingShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs, fc1_luts, fc2_luts);
   if (width == Qwen4Shape::H && fc1 == Qwen4Shape::N1)
-    return run<Qwen4Shape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs);
+    return run<Qwen4Shape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs, fc1_luts, fc2_luts);
   if (width == NemotronShape::H && fc1 == NemotronShape::N1)
-    return run<NemotronShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs);
+    return run<NemotronShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs, fc1_luts, fc2_luts);
+  if (width == NemoChonkShape::H && fc1 == NemoChonkShape::N1)
+    return run<NemoChonkShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs, fc1_luts, fc2_luts);
   TORCH_CHECK(false, "w3_moe: no expert geometry with x width ", width, " and ", fc1, " fc1 rows per expert");
   return torch::Tensor();
 }

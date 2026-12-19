@@ -55,7 +55,7 @@ def settings_for(args, **kw) -> Settings:
 def serve(args) -> int:
     if not args.target and not (os.environ.get("HIBANA_TARGET") or read_config_file(config_file()).get("HIBANA_TARGET")):
         # serving takes the GPU and may start a download of 26-135 GB: only on a model someone named
-        sys.exit("hibana serve: name a model: 27b, flashnext, nemotron, bolt, inkling or qwen4 (or set HIBANA_TARGET)")
+        sys.exit("hibana serve: name a model: 27b, flashnext, nemotron, bolt, inkling, qwen4 or nemochonk (or set HIBANA_TARGET)")
     try:
         s = settings_for(args, traces=args.traces, tp=args.tp)
     except ValueError as exc:
@@ -65,7 +65,7 @@ def serve(args) -> int:
     if args.detach:
         argv = [a for a in sys.argv[1:] if a not in ("--detach", "-d")]
         try:
-            preflight.check_host(guard.floor_kib(s.values))
+            preflight.check_host(guard.floor_kib(s.values), peak_kib=preflight.load_peak_kib(s.target))
             preflight.ensure_snapshots(s)  # downloads show here, not in the service's log
             preflight.ensure_w3(s)
             service.start(s.service, [*argv, "--no-fetch"], s.log_file(), f"Hibana {s.target}")
@@ -76,7 +76,7 @@ def serve(args) -> int:
     if ctl.server_info(str(s.port)) is not None:
         sys.exit(f"hibana serve: something already serves {s.url} (hibana stop, or stop the server in its terminal)")
     try:
-        host = preflight.check_host(guard.floor_kib(s.values))
+        host = preflight.check_host(guard.floor_kib(s.values), peak_kib=preflight.load_peak_kib(s.target))
         missing = preflight.ensure_snapshots(s, fetch=not args.no_fetch)
         if missing:
             raise preflight.PreflightError(f"missing from the model cache: {', '.join(missing)}")

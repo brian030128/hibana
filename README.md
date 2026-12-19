@@ -41,7 +41,7 @@ Any OpenAI client works against `http://127.0.0.1:30005/v1` and Anthropic client
 ## Models
 
 Pick a model and run its command. Hibana downloads the publisher's checkpoint from Hugging Face at a pinned revision,
-and for the Qwen models and Super a calibrated 3-bit copy that the default `fast` profile decodes with.
+and for the Qwen models, Super and NemoChonk a calibrated 3-bit copy that the default `fast` profile decodes with.
 
 <details>
 <summary><h3><img src="https://cdn.jsdelivr.net/npm/@lobehub/icons-static-svg@1.102.0/icons/qwen-color.svg" width="24" height="24" alt=""> Qwen3.8-Flash-Next</h3></summary>
@@ -152,6 +152,24 @@ uv run hibana serve qwen4               # http://127.0.0.1:30008
 
 </details>
 
+<details>
+<summary><h3><img src="https://cdn.jsdelivr.net/npm/@lobehub/icons-static-svg@1.102.0/icons/mistral-color.svg" width="24" height="24" alt=""> NemoChonk-Nano-95B-A7B-Preview</h3></summary>
+
+Mistral's 95B hybrid mixture-of-experts model (7B active, Gated Delta Product + Sparse MQA), on one Spark.
+
+```bash
+uv run hibana serve nemochonk           # http://127.0.0.1:30009
+```
+
+- **Download:** 99 GB, the model (63 GB) and its 3-bit copy (36 GB)
+- **Input:** text, and images with `HIBANA_VISION=1` ([images](docs/api.md#images))
+- **Draft:** its own MTP head
+- **Checkpoints:** [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview),
+  [3-bit copy](https://huggingface.co/shadowpa0327/NemoChonk-Nano-95B-A7B-W3-GPTQ)
+- **More:** [NemoChonk](docs/nemochonk.md)
+
+</details>
+
 Not sure which to pick? Side by side:
 
 | Model | Size | Download | Sparks | Images | Command |
@@ -162,6 +180,7 @@ Not sure which to pick? Side by side:
 | Nemotron 3.5 Bolt | 74B MoE, 9B active | 25 GB | 1 | yes | `hibana serve bolt` |
 | Inkling 2 Mini | 26B looped MoE, 3.4B active | 20 GB | 1 | | `hibana serve inkling` |
 | Qwen4-35B-A3B | 35B MoE, 3B active | 47 GB | 1 | with `HIBANA_VISION=1` | `hibana serve qwen4` |
+| NemoChonk-Nano-95B-A7B-Preview | 95B MoE, 7B active | 99 GB | 1 | with `HIBANA_VISION=1` | `hibana serve nemochonk` |
 
 ## Requirements
 
@@ -177,7 +196,7 @@ Not sure which to pick? Side by side:
 
 | | |
 |---|---|
-| `hibana serve <model>` | Serve a model in the foreground (`27b`, `flashnext`, `nemotron`, `bolt`, `inkling`, `qwen4`) |
+| `hibana serve <model>` | Serve a model in the foreground (`27b`, `flashnext`, `nemotron`, `bolt`, `inkling`, `qwen4`, `nemochonk`) |
 | `hibana serve <model> --detach` | The same as a background service; `hibana stop`, `hibana logs -f` |
 | `hibana serve <model> --exact` | The model's own outputs, for benchmarks (the default `fast` profile is faster and slightly lossy; also `--throughput`) |
 | `hibana serve <model> --tp 2` | The Qwen models on two Sparks linked by their ConnectX ports ([tensor parallel](docs/tensor-parallel.md)) |
@@ -195,7 +214,7 @@ For more details:
 - [Operations](docs/operations.md): settings, serving profiles and the SSD tier
 - [API](docs/api.md): endpoints, tool calls, images and constrained output
 - [Tensor parallel](docs/tensor-parallel.md): serving on two Sparks
-- Models: [Flash-Next](docs/flashnext.md), [Nemotron Super](docs/nemotron.md), [Nemotron Bolt](docs/bolt.md), [Inkling 2 Mini](docs/inkling.md), [Qwen4-35B-A3B](docs/qwen4.md)
+- Models: [Flash-Next](docs/flashnext.md), [Nemotron Super](docs/nemotron.md), [Nemotron Bolt](docs/bolt.md), [Inkling 2 Mini](docs/inkling.md), [Qwen4-35B-A3B](docs/qwen4.md), [NemoChonk](docs/nemochonk.md)
 - [Evaluation](docs/evaluation.md): measuring quality and speed
 - [All documentation](docs/README.md) and [contributing](CONTRIBUTING.md)
 

@@ -501,3 +501,45 @@ def test_qwen4_serves_flashnext_profiles_with_its_nvfp4_experts(env):
     for size in (2, 4):  # tensor parallel keeps the model's own FP4 K/V and its DFlash2 drafter
         t = resolve(env, "qwen4", tp=size)
         assert t.proposer == "dflash2" and t.get("HIBANA_KV_FORMAT") == "nvfp4"
+
+
+def test_nemochonk_profiles_and_lm_head_resolution(env):
+    from hibana.engine.config import EngineConfig
+
+    ex = resolve(env, "nemochonk", "exact")
+    assert (ex.target, ex.port, ex.proposer) == ("nemochonk", 30009, "mtp")
+    assert ex.get("HIBANA_NEMOCHONK_LM_HEAD") == "bf16"
+    assert ex.get("HIBANA_NEMOCHONK_TRUNK") == "nf12"
+    assert ex.get("HIBANA_ACCEPT_DEFAULT") == "off" and ex.get("HIBANA_ACCEPT_SOFT") == "0"
+    assert (ex.get("HIBANA_DEVICE_ACCEPT"), ex.get("HIBANA_MOE_KEEP"), ex.get("HIBANA_MOE_BUDGET")) == ("0", "0", "0")
+    assert (ex.get("HIBANA_SPEC"), ex.get("HIBANA_MAX_BATCH"), ex.get("HIBANA_DRAFT_HEAD")) == ("3", "4", "w2")
+    assert ex.spec == 3
+
+    fast = resolve(env, "nemochonk")
+    assert fast.profile == "fast" and fast.spec == 6
+    assert fast.get("HIBANA_W3_DECODE") == "1"
+    assert fast.get("HIBANA_NEMOCHONK_LM_HEAD") == "w3"
+    assert fast.get("HIBANA_NEMOCHONK_TRUNK") == "fp8"
+    assert (fast.get("HIBANA_DRAFT_HEAD"), fast.get("HIBANA_DRAFT_HEAD_RESCORE")) == ("w2", "16")
+    assert (fast.get("HIBANA_DEVICE_ACCEPT"), fast.get("HIBANA_MTP_SAMPLE")) == ("1", "1")
+    assert (fast.get("HIBANA_ACCEPT_DEFAULT"), fast.get("HIBANA_ACCEPT_SOFT"), fast.get("HIBANA_ACCEPT_SOFT_GATE")) == ("2:0.5", "0.25", "3:2.0")
+    assert (fast.get("HIBANA_MOE_KEEP"), fast.get("HIBANA_MOE_BUDGET")) == ("6", "24:128")
+    assert (fast.get("HIBANA_SPEC"), fast.get("HIBANA_SPEC_DEPTHS"), fast.get("HIBANA_SPEC_STEP_COST"), fast.get("HIBANA_SPEC_ADAPTIVE_BATCH")) == ("6", "2:5,4:4", "0.10", "8")
+    fast_cfg = EngineConfig.from_env(fast.engine_env(None))
+    assert fast_cfg.spec_adaptive_batch == 8
+    assert fast_cfg.nemochonk_lm_head == "w3" and fast_cfg.nemochonk_trunk == "fp8" and fast_cfg.draft_head == "w2" and fast_cfg.draft_head_rescore == 16
+    assert fast_cfg.w3_decode is False  # calibrated-only fallback when no W3 checkpoint is passed
+
+    tp_prof = resolve(env, "nemochonk", "throughput")
+    assert tp_prof.spec == 6 and tp_prof.get("HIBANA_MAX_BATCH") == "16"
+    assert tp_prof.get("HIBANA_W3_DECODE") == "1"
+    assert tp_prof.get("HIBANA_SPEC_DEPTHS") == "2:5,4:4,8:4,16:3"
+    assert tp_prof.get("HIBANA_SPEC_STEP_COST") == "0.10"
+    assert tp_prof.get("HIBANA_NEMOCHONK_LM_HEAD") == "w3"
+    assert tp_prof.get("HIBANA_NEMOCHONK_TRUNK") == "fp8"
+    assert (ex.get("HIBANA_STABLE_NUMERICS"), fast.get("HIBANA_STABLE_NUMERICS"), tp_prof.get("HIBANA_STABLE_NUMERICS")) == ("1", "0", "0")
+    assert EngineConfig.from_env(ex.engine_env(None)).stable_numerics and not fast_cfg.stable_numerics
+
+    # Clamping HIBANA_MAX_BATCH / HIBANA_SPEC updates HIBANA_SPEC_DEPTHS cleanly.
+    capped = resolve(env, "nemochonk", "throughput", overrides={"HIBANA_MAX_BATCH": "8", "HIBANA_SPEC": "4"})
+    assert capped.get("HIBANA_SPEC_DEPTHS") == "2:4,4:4,8:4"
