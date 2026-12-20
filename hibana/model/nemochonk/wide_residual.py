@@ -53,6 +53,7 @@ class WideResidualConnection(nn.Module):
         quantize2: bool = False,
         store_normed2: bool = True,
         extra_update: torch.Tensor | None = None,
+        swizzle_scales: bool = True,
         inplace_write: bool = False,
     ):
         return wide_write_read_norm(
@@ -60,7 +61,7 @@ class WideResidualConnection(nn.Module):
             write_logit=self.write_logits, retention_logit=self.retention_logits, max_forget=self.max_forget,
             store_normed1=store_normed1, quantize1=quantize1,
             read_logit2=read_logits2, weight2=weight2, eps2=eps2, store_normed2=store_normed2, quantize2=quantize2,
-            inplace_write=inplace_write,
+            swizzle_scales=swizzle_scales, inplace_write=inplace_write,
         )
 
 

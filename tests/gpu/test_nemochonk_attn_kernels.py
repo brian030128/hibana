@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from hibana.kernels import dsa_indexer
 from hibana.kernels.dsa_indexer import (
     DEFAULT_AMAX_FLOOR, INDEX_HEAD_DIM, INDEX_HEADS, INDEX_NORM_EPS, INDEX_TOPK,
     PAGE_AUX_BYTES, WEIGHTS_SCALE, fused_k_norm_scatter, fused_q_quant_scale, layernorm, score_mqa, select_topk,
@@ -304,3 +305,43 @@ def test_k6_k7_prefill_stride1_boundaries_and_cuda_graph():
         sparse_mqa_prefill_fp8(q_s1, kv_cache, kv_indices=kv_indices, kv_indptr=kv_indptr, qo_indptr=qo, max_q_len=64, positions=positions, out=o_cg)
     g.replay()
     torch.testing.assert_close(o_cg, o_qo)
+
+
+@pytest.mark.parametrize("page_size", [1, 64])
+@pytest.mark.parametrize("steps", [2, 5, 7])
+def test_k6_score_mqa_verify_bitwise_and_graph(page_size, steps):
+    seq_lens = [2200, 2350, 2100]
+    q_lens = [steps] * len(seq_lens)
+    page_aux, kv_indices, kv_indptr, row_seq, positions, q_fp8, w_sc = _setup_k6(seq_lens, q_lens, page_size, 1700 + steps + page_size)
+    cap = 4096
+    args = (q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions)
+    ref = score_mqa(*args, cap, verify_steps=1)
+    ver = score_mqa(*args, cap, verify_steps=steps)
+    assert torch.equal(ref, ver)
+
+    # A full group starting one row late spans two different KV tables.
+    shifted = score_mqa(*args, cap, row_offset=1, chunk_rows=steps, verify_steps=steps)
+    assert torch.equal(shifted, ref[1:1 + steps])
+    with pytest.raises(RuntimeError, match="row_offset"):
+        dsa_indexer._module().score_mqa_verify(*args, shifted, 1, steps, cap, steps)
+    assert torch.equal(score_mqa(*args, cap, row_offset=steps, verify_steps=steps), ref[steps:])
+
+    # Scratch has room for two whole sequences and one extra row.
+    scratch = torch.empty((steps * 2 + 1, cap), dtype=torch.float32, device="cuda")
+    tk_ref = select_topk(q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions, max_len=cap, verify_steps=1)
+    tk_ver = select_topk(q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions, max_len=cap, scores_scratch=scratch, verify_steps=steps)
+    assert torch.equal(tk_ref, tk_ver)
+
+    out_cg = torch.empty_like(tk_ver)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        select_topk(q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions, max_len=cap, scores_scratch=scratch, out=out_cg, verify_steps=steps)
+    g.replay()
+    assert torch.equal(out_cg, tk_ref)
+
+    if page_size == 1 and steps == 2:
+        with pytest.raises(ValueError, match="max_len"):
+            score_mqa(*args, -1, out=ref, verify_steps=steps)
+        bad_aux = torch.zeros((page_aux.shape[0], 133), dtype=torch.uint8, device="cuda")[:, 1:]
+        with pytest.raises(RuntimeError, match="4-byte aligned"):
+            score_mqa(q_fp8, w_sc, bad_aux, kv_indices, kv_indptr, row_seq, positions, cap, verify_steps=steps)

@@ -410,7 +410,7 @@ def nemochonk_defaults(profile: str) -> dict[str, str]:
     if profile == "throughput":
         p.update(
             HIBANA_MAX_BATCH="16",
-            HIBANA_SPEC_DEPTHS="2:5,4:4,8:4,16:3",
+            HIBANA_SPEC_DEPTHS="2:5,4:4,8:3,16:3",
         )
     return p
 

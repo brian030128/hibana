@@ -377,6 +377,151 @@ def test_k8_k12_r3_r4_mxfp8_router_rmsnorm_and_95b_dims(monkeypatch):
                                       torch.sigmoid(torch.randn(32, 24, 3, device=dev)) * 0.3, initial_state=p95, initial_state_indices=torch.zeros(1, dtype=torch.int32, device=dev))).all()
 
 
+def test_k8_mxfp8_sm121_staged_and_bf16_staged_parity():
+    from hibana.kernels.mxfp8 import (
+        Mxfp8Linear,
+        clamped_relu2,
+        clamped_relu2_mxfp8,
+        mxfp8_small_m_cuda,
+        mxfp8_sm121_gemm_cuda,
+        quantize_mxfp8,
+        quantize_mxfp8_linear_cuda,
+        sm121_enabled,
+    )
+
+    torch.manual_seed(2027)
+    dev = "cuda"
+    # 1. Bit-exactness of quant_mxfp8_linear_cuda vs Triton quantize_mxfp8(swizzled=False)
+    for M, K in ((1, 3072), (17, 768), (32, 4096), (64, 3072)):
+        x = torch.randn((M, K), dtype=torch.bfloat16, device=dev) * 2.0
+        if M >= 2:
+            x[0].zero_()
+        q_cu, s_cu = quantize_mxfp8_linear_cuda(x)
+        q_tr, s_tr = quantize_mxfp8(x, swizzled=False)
+        assert torch.equal(s_cu, s_tr) and torch.equal(q_cu.view(torch.uint8), q_tr.view(torch.uint8))
+
+    # 2. 100%-BF16-act staged TC kernel across M=4..32, aligned & odd N, BF16/FP32, with/without clamped_relu2
+    for M, N, K in ((4, 768, 3072), (8, 4096, 3072), (16, 515, 256), (17, 3072, 768), (32, 768, 3072)):
+        x = torch.randn((M, K), dtype=torch.bfloat16, device=dev) * 0.5
+        lin = Mxfp8Linear.from_bf16(torch.randn((N, K), dtype=torch.bfloat16, device=dev) * 0.05)
+        ref = x.float() @ lin.dequantize().T
+        for act in (False, True):
+            exp = ref_clamped_relu2(ref, 16.0) if act else ref
+            for odt in (torch.bfloat16, torch.float32):
+                got = mxfp8_small_m_cuda(x, lin.weight, lin.weight_scale, act_relu2=act, clamp_scale=16.0, out_dtype=odt)
+                assert got.dtype == odt and _cos(got, exp) > 0.9995
+
+    if not sm121_enabled():
+        return
+
+    # 3. Native SM121 MXFP8 staged kernel (M=1..64): parity vs torch._scaled_mm & bit-exact fused clamped_relu2->MXFP8
+    for M, N, K in ((1, 4096, 3072), (16, 512, 3072), (17, 768, 3072), (32, 4096, 3072), (33, 3072, 768), (64, 512, 3072), (64, 3072, 4096)):
+        x = torch.randn((M, K), dtype=torch.bfloat16, device=dev) * 0.5
+        lin = Mxfp8Linear.from_bf16(torch.randn((N, K), dtype=torch.bfloat16, device=dev) * 0.05)
+        xq_sw, xs_sw = quantize_mxfp8(x, swizzled=True)
+        xq_l, xs_l = quantize_mxfp8_linear_cuda(x)
+        ref_bf16 = lin.forward_quantized(xq_sw, xs_sw, out_dtype=torch.bfloat16)
+        ref_fp32 = lin.forward_quantized(xq_sw, xs_sw, out_dtype=torch.float32)
+        got_bf16 = lin.forward_quantized(xq_l, xs_l, out_dtype=torch.bfloat16)
+        got_fp32 = lin.forward_quantized(xq_l, xs_l, out_dtype=torch.float32)
+        assert got_bf16.dtype == torch.bfloat16 and got_fp32.dtype == torch.float32
+        assert (got_bf16.float() - ref_bf16.float()).norm() / ref_bf16.float().norm().clamp_min(1e-6) < 1e-3
+        assert (got_fp32 - ref_fp32).norm() / ref_fp32.norm().clamp_min(1e-6) < 1e-3
+        # Fused clamped_relu2 -> BF16 (out_mode=2) and fused clamped_relu2 -> MXFP8 (out_mode=3)
+        r2_bf16, _ = mxfp8_sm121_gemm_cuda(xq_l, xs_l, lin.weight, lin.weight_scale, out_mode=2, clamp_scale=16.0)
+        assert _cos(r2_bf16, clamped_relu2(got_bf16, 16.0)) > 0.99999
+        hq_exp, hs_exp = clamped_relu2_mxfp8(got_bf16, clamp_scale=16.0, swizzled=False)
+        hq_got, hs_got = _cg(lambda: lin.forward_quantized_relu2_mxfp8(xq_l, xs_l, clamp_scale=16.0))
+        assert torch.equal(hs_got, hs_exp) and torch.equal(hq_got.view(torch.uint8), hq_exp.view(torch.uint8))
+
+
+def test_k8_mxfp8_sm121_and_bf16_edge_cases_and_pdl_graph_coherence():
+    from hibana.kernels.mxfp8 import (
+        Mxfp8Linear,
+        mxfp8_small_m_cuda,
+        mxfp8_sm121_gemm_cuda,
+        quantize_mxfp8_linear_cuda,
+        sm121_enabled,
+    )
+    from hibana.kernels.wide_residual import wide_write_read_norm
+
+    torch.manual_seed(2028)
+    dev = torch.device("cuda")
+
+    # Empty M=0 / N=0 / K=0 and clamp_scale validation
+    x8 = torch.randn((8, 128), dtype=torch.bfloat16, device=dev)
+    wq = torch.zeros((64, 128), dtype=torch.float8_e4m3fn, device=dev)
+    ws = torch.full((64, 4), 127, dtype=torch.uint8, device=dev)
+    assert mxfp8_small_m_cuda(x8[:0], wq, ws).shape == (0, 64)
+    assert mxfp8_small_m_cuda(x8, wq[:0], ws[:0]).shape == (8, 0)
+    y_k0 = mxfp8_small_m_cuda(
+        torch.empty((8, 0), dtype=torch.bfloat16, device=dev),
+        torch.empty((33, 0), dtype=torch.float8_e4m3fn, device=dev),
+        torch.empty((33, 0), dtype=torch.uint8, device=dev),
+    )
+    assert y_k0.shape == (8, 33) and (y_k0 == 0).all()
+    xq0, xs0 = quantize_mxfp8_linear_cuda(x8[:0])
+    assert xq0.shape == (0, 128) and xs0.shape == (0, 4)
+    with pytest.raises(RuntimeError):
+        mxfp8_small_m_cuda(x8, wq, ws, act_relu2=True, clamp_scale=0.0)
+
+    # Odd/tail N, short K (KC < STAGES - 1), small_tc fallback (K%128==64), e8m0 weight scales, unaligned slice views
+    for m, n, k in ((5, 1, 128), (5, 2, 256), (9, 63, 64), (16, 1025, 384), (17, 31, 256)):
+        x = torch.randn((m, k), dtype=torch.bfloat16, device=dev) * 0.5
+        lin = Mxfp8Linear.from_bf16(torch.randn((n, k), dtype=torch.bfloat16, device=dev) * 0.1)
+        got = mxfp8_small_m_cuda(x, lin.weight, lin.weight_scale.view(torch.float8_e8m0fnu), act_relu2=True, clamp_scale=8.0)
+        assert _cos(got, ref_clamped_relu2(x.float() @ lin.dequantize().T, 8.0)) > 0.999
+    x_sl = torch.randn((20, 300), dtype=torch.bfloat16, device=dev)[3:19, 3:259]
+    lin_sl = Mxfp8Linear.from_bf16(torch.randn((67, 256), dtype=torch.bfloat16, device=dev) * 0.1)
+    assert _cos(mxfp8_small_m_cuda(x_sl, lin_sl.weight, lin_sl.weight_scale), x_sl.float() @ lin_sl.dequantize().T) > 0.999
+
+    if not sm121_enabled():
+        return
+
+    # SM121 empty M=0/N=0, clamp_scale validation, 3D prequantized, and empty forward_quantized_relu2_mxfp8
+    for om in (0, 1, 2, 3):
+        o0, os0 = mxfp8_sm121_gemm_cuda(xq0, xs0, wq, ws, out_mode=om)
+        assert o0.shape == (0, 64) and os0.shape == ((0, 2) if om == 3 else (0,))
+    with pytest.raises(RuntimeError):
+        mxfp8_sm121_gemm_cuda(torch.zeros((8, 128), dtype=torch.float8_e4m3fn, device=dev),
+                              torch.full((8, 4), 127, dtype=torch.uint8, device=dev), wq, ws, out_mode=2, clamp_scale=0.0)
+    lin64 = Mxfp8Linear.from_bf16(torch.randn((64, 128), dtype=torch.bfloat16, device=dev) * 0.1)
+    x3 = torch.randn((4, 8, 128), dtype=torch.bfloat16, device=dev)
+    xq3, xs3 = quantize_mxfp8_linear_cuda(x3.reshape(-1, 128))
+    y3 = lin64(x3, prequantized=(xq3.view(4, 8, 128), xs3.view(4, 8, 4)))
+    assert y3.shape == (4, 8, 64) and _cos(y3, x3.float() @ lin64.dequantize().T) > 0.998
+    qe, se = lin64.forward_quantized_relu2_mxfp8(xq3[:0], xs3[:0])
+    assert qe.shape == (0, 64) and se.shape == (0, 2)
+
+    # Repeated CUDA-graph PDL replays with wildly varying magnitudes: verifies coherent xs/hs reads across steps
+    T, D, S, H_FFN = 48, 3072, 3, 1536
+    st_in = torch.randn((T, S * D), dtype=torch.bfloat16, device=dev)
+    upd_in = torch.randn((T, D), dtype=torch.bfloat16, device=dev)
+    r_l, w_l, ret_l = torch.randn(S, device=dev), torch.randn(S, device=dev), torch.randn(S, device=dev)
+    nw = torch.ones(D, dtype=torch.bfloat16, device=dev)
+    w1 = Mxfp8Linear.from_bf16(torch.randn((H_FFN, D), dtype=torch.bfloat16, device=dev) * 0.1)
+    w2 = Mxfp8Linear.from_bf16(torch.randn((D, H_FFN), dtype=torch.bfloat16, device=dev) * 0.1)
+
+    def _pdl_chain(st, upd):
+        _, (_, q1), _ = wide_write_read_norm(
+            st, r_l, nw, update=upd, write_logit=w_l, retention_logit=ret_l,
+            store_normed1=False, quantize1=True, swizzle_scales=False, inplace_write=False,
+        )
+        hq, hs = w1.forward_quantized_relu2_mxfp8(*q1, clamp_scale=16.0)
+        return w2.forward_quantized(hq, hs)
+
+    _ = _pdl_chain(st_in, upd_in)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        g_y = _pdl_chain(st_in, upd_in)
+    for mag in (0.01, 20.0, 0.05, 50.0, 0.002):
+        ns, nu = torch.randn_like(st_in) * mag, torch.randn_like(upd_in) * mag
+        st_in.copy_(ns)
+        upd_in.copy_(nu)
+        g.replay()
+        assert torch.equal(g_y.view(torch.uint16), _pdl_chain(ns.clone(), nu.clone()).view(torch.uint16))
+
+
 @pytest.mark.parametrize("batch,steps,keep,budget,per_req,n_live", [(4, 6, 4, 48, 16, None), (8, 6, 4, 48, 16, None), (1, 1, 2, 18, 16, None),
                                                                  (16, 4, 6, 128, 24, 9), (16, 4, 6, 128, 24, 11), (16, 4, 6, 128, 24, 13)])
 def test_k10_route_budget_strict_skew_and_negative_underflow(batch, steps, keep, budget, per_req, n_live):

@@ -11,7 +11,14 @@ from hibana.engine.context import ForwardContext
 from hibana.kernels import w3, w3_moe
 from hibana.kernels.mxfp4_moe import BUDGET_MAX_ROWS, mxfp4_moe, sigmoid_score_route, sigmoid_score_route_budget
 from hibana.kernels.mxfp4_moe import swizzle_scales_inplace as _swizzle_inplace
-from hibana.kernels.mxfp8 import Mxfp8Linear, clamped_relu2, clamped_relu2_mxfp8, dense_clamped_relu2_ffn, quantize_mxfp8
+from hibana.kernels.mxfp8 import (
+    Mxfp8Linear,
+    can_sm121_mxfp8,
+    clamped_relu2,
+    clamped_relu2_mxfp8,
+    dense_clamped_relu2_ffn,
+    quantize_mxfp8,
+)
 from hibana.model.nemochonk.config import (
     ACTIVATION_TANH_CLAMP_SCALE,
     EXPERTS_PER_TOKEN,
@@ -55,6 +62,14 @@ class NemoChonkDenseFfn(nn.Module):
             return w3.w3_linear(act, self.w2.w3) if self.w2.w3 is not None else self.w2(act)
         pq = prequantized if (prequantized is not None and self.can_prequantize_input()) else None
         if pq is not None:
+            if (
+                pq[0].is_cuda
+                and pq[1].ndim == 2
+                and can_sm121_mxfp8(t, self.w1.out_features, self.w1.in_features, pq[0].device)
+                and can_sm121_mxfp8(t, self.w2.out_features, self.w2.in_features, pq[0].device)
+            ):
+                hq, hs = self.w1.forward_quantized_relu2_mxfp8(*pq, clamp_scale=self.clamp_scale)
+                return self.w2.forward_quantized(hq, hs)
             h = self.w1.forward_quantized(*pq)
             if self.w2.weight_scale_swizzled is not None and (self.w2.in_features // 32) % 4 == 0:
                 hq, hs = clamped_relu2_mxfp8(h, clamp_scale=self.clamp_scale, swizzled=True)
@@ -157,18 +172,32 @@ class NemoChonkShortcutMoe(nn.Module):
             return 0
         return max(min(self.MIN_GUARANTEE, self.keep), min(self.keep, 2 * self._cap(rows, steps) // max(rows, 1)))
 
+    def can_prequantize_routed(self, t: int) -> bool:
+        """True when `routed_down_fp8` already quantizes inputs (`33 <= t <= 64`) and can consume linear scales from `wide_write_read_norm`."""
+        if not (33 <= t <= 64) or self.routed_down_fp8 is None or not self.routed_down_fp8.weight.is_cuda:
+            return False
+        if self.routed_down_w3 is not None and t <= w3.NARROW_ROWS and w3.enabled():
+            return False
+        return can_sm121_mxfp8(t, self.routed_down_fp8.out_features, self.routed_down_fp8.in_features, self.routed_down_fp8.weight.device)
+
     def _linear_proj(
         self, x: torch.Tensor, fp8_lin: Mxfp8Linear | None,
         bf16_w: nn.Parameter | None, w3_w: w3.W3Weight | None = None,
+        prequantized: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         t = x.shape[0]
         if w3_w is not None and 1 <= t <= w3.NARROW_ROWS and w3.enabled():
             return w3.w3_linear(x, w3_w)
         if fp8_lin is not None:
-            return fp8_lin(x)
+            return fp8_lin(x, prequantized=prequantized)
         return F.linear(x, bf16_w)
 
-    def forward_routed(self, moe_in: torch.Tensor, ctx: ForwardContext | None = None) -> torch.Tensor:
+    def forward_routed(
+        self,
+        moe_in: torch.Tensor,
+        ctx: ForwardContext | None = None,
+        prequantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         if moe_in.shape[0] == 0:
             return torch.empty_like(moe_in)
         if moe_in.is_cuda and self.gate_weight.is_cuda and moe_in.dtype == torch.bfloat16 and self.gate_weight.dtype == torch.bfloat16 and moe_in.ndim == 2:
@@ -200,7 +229,7 @@ class NemoChonkShortcutMoe(nn.Module):
                 router_logits, self.router_biases, topk=self.topk, routed_scale=self.routed_scale, slots=None, steps=1,
             )
 
-        latent = self._linear_proj(moe_in, self.routed_down_fp8, self.routed_expert_down_proj, self.routed_down_w3)
+        latent = self._linear_proj(moe_in, self.routed_down_fp8, self.routed_expert_down_proj, self.routed_down_w3, prequantized=prequantized)
         if self.experts_w3 is not None:
             moe_out = w3_moe.w3_moe(self.experts_w3, latent, ids, weights, pairs_bf16=latent.shape[0] > 64)
         else:

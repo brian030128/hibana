@@ -137,9 +137,13 @@ class VerifyGraphs:
         st["norm"].copy_(out["norm"])
         for lid, rows in (out.get("features") or {}).items():
             st["features"][lid].copy_(rows)
-        logits = self.ex.model.logits(out["norm"])
-        st["logits"].copy_(logits)
-        st["argmax"].copy_(logits.argmax(-1))
+        if (into := getattr(self.ex.model, "logits_into", None)) is not None:
+            into(out["norm"], st["logits"])
+            st["argmax"].copy_(st["logits"].argmax(-1))
+        else:
+            logits = self.ex.model.logits(out["norm"])
+            st["logits"].copy_(logits)
+            st["argmax"].copy_(logits.argmax(-1))
 
     def pick(self, b: int) -> int:
         return graph_set.pick(self.sizes, b)

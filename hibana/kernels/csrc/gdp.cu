@@ -52,29 +52,29 @@ __device__ __forceinline__ void l2norm4(float (&x)[4]) {
 template <bool WITH_DECAY>
 __device__ __forceinline__ void step16(
     float (&h)[16], const float* __restrict__ kn, float eg, float v, float beta, int sub_lane) {
+  float4 kv[4];
   float acc = 0.f;
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    const float4 kv = *reinterpret_cast<const float4*>(kn + i * 32 + sub_lane * 4);
+    kv[i] = *reinterpret_cast<const float4*>(kn + i * 32 + sub_lane * 4);
     if constexpr (WITH_DECAY) {
       h[4 * i + 0] *= eg;
       h[4 * i + 1] *= eg;
       h[4 * i + 2] *= eg;
       h[4 * i + 3] *= eg;
     }
-    acc = fmaf(h[4 * i + 0], kv.x, acc);
-    acc = fmaf(h[4 * i + 1], kv.y, acc);
-    acc = fmaf(h[4 * i + 2], kv.z, acc);
-    acc = fmaf(h[4 * i + 3], kv.w, acc);
+    acc = fmaf(h[4 * i + 0], kv[i].x, acc);
+    acc = fmaf(h[4 * i + 1], kv[i].y, acc);
+    acc = fmaf(h[4 * i + 2], kv[i].z, acc);
+    acc = fmaf(h[4 * i + 3], kv[i].w, acc);
   }
   const float vp = (v - subwarp8_sum(acc)) * beta;
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    const float4 kv = *reinterpret_cast<const float4*>(kn + i * 32 + sub_lane * 4);
-    h[4 * i + 0] = fmaf(kv.x, vp, h[4 * i + 0]);
-    h[4 * i + 1] = fmaf(kv.y, vp, h[4 * i + 1]);
-    h[4 * i + 2] = fmaf(kv.z, vp, h[4 * i + 2]);
-    h[4 * i + 3] = fmaf(kv.w, vp, h[4 * i + 3]);
+    h[4 * i + 0] = fmaf(kv[i].x, vp, h[4 * i + 0]);
+    h[4 * i + 1] = fmaf(kv[i].y, vp, h[4 * i + 1]);
+    h[4 * i + 2] = fmaf(kv[i].z, vp, h[4 * i + 2]);
+    h[4 * i + 3] = fmaf(kv[i].w, vp, h[4 * i + 3]);
   }
 }
 
@@ -106,8 +106,8 @@ __device__ __forceinline__ void load_row16(float (&h)[16], const float* __restri
 __device__ __forceinline__ void store_row16(float* __restrict__ row_ptr, const float (&h)[16], int sub_lane) {
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    *reinterpret_cast<float4*>(row_ptr + i * 32 + sub_lane * 4) =
-        make_float4(h[4 * i + 0], h[4 * i + 1], h[4 * i + 2], h[4 * i + 3]);
+    __stcs(reinterpret_cast<float4*>(row_ptr + i * 32 + sub_lane * 4),
+           make_float4(h[4 * i + 0], h[4 * i + 1], h[4 * i + 2], h[4 * i + 3]));
   }
 }
 
@@ -497,13 +497,15 @@ struct GdpCommitParams {
   int B, H, HV, S;
 };
 
-__global__ void __launch_bounds__(128) gdp_commit_kernel(const GdpCommitParams p) {
+constexpr int kCommitBlockV = 32;  // 1 block (8 warps = 256 threads) owns 32 value rows of [V=64, K=128]
+
+__global__ void __launch_bounds__(256) gdp_commit_kernel(const GdpCommitParams p) {
   __shared__ __align__(16) float sk[kTB][kU][kK];
 
   const int r = blockIdx.x;
   const int lhv_blk = blockIdx.y;
-  const int lhv = lhv_blk >> 2;
-  const int vh = lhv_blk & 3;
+  const int lhv = lhv_blk >> 1;
+  const int vh = lhv_blk & 1;
   const int layer = lhv / p.HV;
   const int hv = lhv % p.HV;
   const int head = hv / (p.HV / p.H);
@@ -513,11 +515,11 @@ __global__ void __launch_bounds__(128) gdp_commit_kernel(const GdpCommitParams p
   const int lane = tid & 31;
   const int row_in_warp = lane >> 3;
   const int sub_lane = lane & 7;
-  const int row = vh * kBlockV + warp * 4 + row_in_warp;
+  const int row = vh * kCommitBlockV + warp * 4 + row_in_warp;
 
   const int64_t slot = p.slots[r];
-  if (slot < 0) return;
-  const int count = p.counts[r];
+  const int count = min(p.counts[r], p.S);
+  if (slot < 0 || count <= 0) return;
 
   float h[16];
   load_row16(h, p.state + layer * p.state_layer + slot * p.state_slot +
@@ -525,11 +527,13 @@ __global__ void __launch_bounds__(128) gdp_commit_kernel(const GdpCommitParams p
              sub_lane);
 
   const int64_t lb = static_cast<int64_t>(layer) * p.B + r;
+  const int wgrp = warp >> 2;
+  const int wrole = warp & 3;
   for (int t0 = 0; t0 < count; t0 += kTB) {
     const int tn = min(kTB, count - t0);
-    for (int j = 0; j < tn; ++j) {
-      if (warp < kU) {
-        const int u = warp;
+    for (int j = wgrp; j < tn; j += 2) {
+      if (wrole < kU) {
+        const int u = wrole;
         const uint2 raw = *reinterpret_cast<const uint2*>(
             p.raw_k + (((lb * p.H + head) * p.S + t0 + j) * kU + u) * kK + 4 * lane);
         const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
@@ -803,8 +807,8 @@ void gdp_commit(
       slots.data_ptr<int32_t>(), counts.data_ptr<int32_t>(), static_cast<int>(raw_v.size(1)),
       static_cast<int>(raw_k.size(2)), static_cast<int>(raw_v.size(2)), static_cast<int>(raw_v.size(3))};
   if (slots.numel() == 0) return;
-  gdp_commit_kernel<<<dim3(static_cast<unsigned>(slots.numel()), static_cast<unsigned>(layers * p.HV * 4)),
-                      128, 0, c10::cuda::getCurrentCUDAStream()>>>(p);
+  gdp_commit_kernel<<<dim3(static_cast<unsigned>(slots.numel()), static_cast<unsigned>(layers * p.HV * 2)),
+                      256, 0, c10::cuda::getCurrentCUDAStream()>>>(p);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

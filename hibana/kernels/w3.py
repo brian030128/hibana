@@ -369,11 +369,11 @@ WIDE: dict[tuple[int, int], dict[int, tuple[int, int] | None]] = {
     (1024, 2304): {48: (2144, 3), 64: (2144, 3), 128: (2144, 1)},
     (2304, 3072): {48: (2144, 1), 64: (2144, 1), 128: (4142, 1)},
     # NemoChonk's copies: GDP q|k|v|gate, out; attention q|k|v, o; output
-    (18432, 3072): {48: (4144, 1), 64: (2144, 1), 128: (8144, 1)},
+    (18432, 3072): {48: (3144, 1), 64: (2144, 1), 128: (8144, 1)},
     (3072, 1536): {48: (2144, 1), 64: (2144, 1), 128: (8144, 1)},
-    (4608, 3072): {48: (2144, 1), 64: (2144, 1), 128: (8144, 1)},
-    (3072, 4096): {48: (4143, 4), 64: (2144, 2), 128: (8144, 1)},
-    (262144, 3072): {48: (4144, 1), 64: (4143, 1), 128: (8144, 1)},
+    (4608, 3072): {48: (3144, 1), 64: (2144, 1), 128: (8144, 1)},
+    (3072, 4096): {48: (3143, 4), 64: (2144, 2), 128: (8144, 1)},
+    (262144, 3072): {48: (3144, 1), 64: (4143, 1), 128: (8144, 1)},
 }
 
 
@@ -415,9 +415,11 @@ def quant_groups(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return out, scale
 
 
-def w3_linear(x: torch.Tensor, w3: W3Weight, x_scale: torch.Tensor | None = None, splits: int | None = None) -> torch.Tensor:
+def w3_linear(x: torch.Tensor, w3: W3Weight, x_scale: torch.Tensor | None = None, splits: int | None = None,
+              out: torch.Tensor | None = None) -> torch.Tensor:
     """y = x @ W^T for x [M, K] in BF16 (quantized per row and 32-group here) or E4M3 with its scale; M <= MAX_ROWS.
-    Returns BF16 [M, N]."""
+    Returns BF16 [M, N]. An optional `out` must be a contiguous BF16 [M, N] tensor on
+    `x.device` with a 4-byte-aligned data pointer."""
     m, k = x.shape
     n = w3.out_features
     if m > MAX_ROWS or k != w3.in_features:
@@ -433,14 +435,21 @@ def w3_linear(x: torch.Tensor, w3: W3Weight, x_scale: torch.Tensor | None = None
         config, parts = wide
         rows = 16 * (config // 1000) * (config // 100 % 10)
         ws, counters = _workspace(x.device, parts * m * n if parts > 1 else 0, (n // 64) * -(-m // rows))
-        return _module().w3_gemm_wide(x_q, scale, w3.planes, w3.scales, w3.row_scale, w3.lut, config, parts, ws, counters)
+        return _module().w3_gemm_wide(x_q, scale, w3.planes, w3.scales, w3.row_scale, w3.lut, config, parts, ws, counters, out)
     if m > NARROW_ROWS:  # two-bit copies: the narrow kernel in parts
         tail = None if scale.numel() == 1 else scale
+        if out is not None:
+            if out.shape != (m, n):
+                raise ValueError(f"w3_linear: out shape {tuple(out.shape)} != ({m}, {n})")
+            for i in range(0, m, NARROW_ROWS):
+                j = min(m, i + NARROW_ROWS)
+                w3_linear(x_q[i:j], w3, scale if tail is None else tail[i:j], splits, out=out[i:j])
+            return out
         return torch.cat([w3_linear(x_q[i:i + NARROW_ROWS], w3, scale if tail is None else tail[i:i + NARROW_ROWS], splits)
                           for i in range(0, m, NARROW_ROWS)])
     splits = splits or splits_for(n, k, m)
     ws, counters = _workspace(x.device, splits * m * n if splits > 1 else 0, n // 128)
-    return _module().w3_gemm(x_q, scale, w3.planes, w3.scales, w3.row_scale, w3.lut, splits, ws, counters)
+    return _module().w3_gemm(x_q, scale, w3.planes, w3.scales, w3.row_scale, w3.lut, splits, ws, counters, out)
 
 
 # ------------------------------------------------------------------ attaching to the served model

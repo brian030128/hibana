@@ -139,6 +139,7 @@ def score_mqa(
     row_offset: int = 0,
     chunk_rows: int | None = None,
     write_masked_inf: bool = True,
+    verify_steps: int = 1,
 ) -> torch.Tensor:
     """Native ReLU MQA scoring with causal masking over paged FP8 indexer keys.
 
@@ -146,8 +147,14 @@ def score_mqa(
         score(t, j) = k_scale[j] * sum_h w_scaled[t, h] * relu(q_fp8[t, h] . k_fp8[j])
     for 0 <= j <= min(positions[t], seq_len(row_seq[t]) - 1), and -inf otherwise
     (upper-triangle -inf writes may be skipped internally when `write_masked_inf=False`).
+    If `chunk_rows` is omitted, score all rows from `row_offset` to the end.
+    For `verify_steps` in 2..8, each consecutive group of that many rows starting at
+    row zero must share one `row_seq` value. Only chunks aligned at both ends reuse
+    the group's KV pages. Leave `verify_steps=1` for variable-length groups.
     """
-    rows = q_fp8.shape[0] if chunk_rows is None else chunk_rows
+    rows = q_fp8.shape[0] - row_offset if chunk_rows is None else chunk_rows
+    if row_offset < 0 or rows < 0 or max_len < 0 or row_offset + rows > q_fp8.shape[0]:
+        raise ValueError("score_mqa: row range or max_len out of bounds")
     if out is None:
         out = torch.empty((rows, max_len), dtype=torch.float32, device=q_fp8.device)
     if rows == 0 or max_len == 0:
@@ -155,9 +162,15 @@ def score_mqa(
     mod = _module()
     kv_indices = _as_int32_contig(kv_indices)
     kv_indptr = _as_int32_contig(kv_indptr)
+    row_seq = row_seq.contiguous()
+    positions = positions.contiguous()
 
-    use_mma = rows > 32 and not torch.cuda.is_current_stream_capturing()
-    if use_mma:
+    if 2 <= verify_steps <= 8 and row_offset % verify_steps == 0 and rows % verify_steps == 0:
+        mod.score_mqa_verify(
+            q_fp8, w_scaled, page_aux, kv_indices, kv_indptr, row_seq, positions,
+            out, row_offset, rows, max_len, int(verify_steps), bool(write_masked_inf),
+        )
+    elif rows > 32 and not torch.cuda.is_current_stream_capturing():
         tiles, count = _tile_workspace(q_fp8.device, rows)
         mod.score_mqa_mma(
             q_fp8, w_scaled, page_aux, kv_indices, kv_indptr, row_seq, positions,
@@ -166,7 +179,7 @@ def score_mqa(
     else:
         mod.score_mqa_warp(
             q_fp8, w_scaled, page_aux, kv_indices, kv_indptr, row_seq, positions,
-            out, row_offset, rows, max_len,
+            out, row_offset, rows, max_len, bool(write_masked_inf),
         )
     return out
 
@@ -193,6 +206,7 @@ def select_topk(
     output: str = "pages",
     scores_scratch: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    verify_steps: int = 1,
 ) -> torch.Tensor:
     """Score + causal mask + exact Top-K selection (`int32`, `-1` padded).
 
@@ -201,6 +215,7 @@ def select_topk(
     - Variable-length prefill automatically chunks over query rows so scratch
       memory remains bounded regardless of batch/sequence length.
     - A row with `topk` causal keys or fewer gets all of them in order.
+    - `verify_steps` uses the same fixed-size `row_seq` groups as `score_mqa`.
     """
     kind = _output_kind(output)
     rows = q_fp8.shape[0]
@@ -211,6 +226,8 @@ def select_topk(
 
     kv_indices = _as_int32_contig(kv_indices)
     kv_indptr = _as_int32_contig(kv_indptr)
+    row_seq = row_seq.contiguous()
+    positions = positions.contiguous()
     if max_len is None:
         max_len = int(kv_indices.shape[0])
 
@@ -222,12 +239,17 @@ def select_topk(
         step = max(1, min(rows, (16 << 20) // max(max_len, 1)))  # at most 64 MiB of float32 scores a chunk
         scores_scratch = torch.empty((step, max_len), dtype=torch.float32, device=q_fp8.device)
 
+    grouped_steps = verify_steps if (2 <= verify_steps <= 8 and rows % verify_steps == 0 and step >= verify_steps) else 1
+    if grouped_steps > 1:
+        step = (step // grouped_steps) * grouped_steps
+
     for r0 in range(0, rows, step):
         n = min(step, rows - r0)
         sc = scores_scratch[:n, :max_len]
         score_mqa(
             q_fp8, w_scaled, page_aux, kv_indices, kv_indptr, row_seq, positions,
             max_len, out=sc, row_offset=r0, chunk_rows=n, write_masked_inf=False,
+            verify_steps=grouped_steps if (n % grouped_steps == 0) else 1,
         )
         use_split = (
             n <= 4

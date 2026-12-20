@@ -1344,7 +1344,8 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
 }  // namespace
 
 torch::Tensor w3_gemm(torch::Tensor x, torch::Tensor x_scale, torch::Tensor planes, torch::Tensor scales, torch::Tensor row_scale,
-                      int64_t lut, int64_t splits, torch::Tensor ws, torch::Tensor counters) {
+                      int64_t lut, int64_t splits, torch::Tensor ws, torch::Tensor counters,
+                      c10::optional<torch::Tensor> out = c10::nullopt) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == at::kFloat8_e4m3fn && x.is_contiguous(), "x must be a contiguous e4m3 CUDA matrix");
   TORCH_CHECK(x_scale.dtype() == at::kFloat && x_scale.is_contiguous() && row_scale.dtype() == at::kFloat, "scales must be contiguous fp32");
   TORCH_CHECK(planes.dtype() == at::kUInt32 && scales.dtype() == at::kByte && ws.dtype() == at::kFloat && counters.dtype() == at::kInt);
@@ -1360,7 +1361,16 @@ torch::Tensor w3_gemm(torch::Tensor x, torch::Tensor x_scale, torch::Tensor plan
   const bool grouped = x_scale.numel() == static_cast<int64_t>(M) * (K / 32) && K > 32;
   const int x_scale_stride = x_scale.numel() == 1 ? 0 : 1;
   TORCH_CHECK(grouped || x_scale_stride == 0 || x_scale.numel() == M, "x_scale must be a scalar, one per row or one per row and 32-group");
-  auto y = torch::empty({M, N}, x.options().dtype(at::kBFloat16));
+  torch::Tensor y;
+  if (out.has_value()) {
+    y = *out;
+    TORCH_CHECK(y.is_cuda() && y.device() == x.device() && y.dtype() == at::kBFloat16 && y.is_contiguous() && y.dim() == 2 && y.size(0) == M && y.size(1) == N,
+                "w3_gemm: out must be a contiguous [M, N] bf16 CUDA matrix on x's device");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(y.data_ptr()) % alignof(__nv_bfloat162) == 0,
+                "w3_gemm: out must be 4-byte aligned");
+  } else {
+    y = torch::empty({M, N}, x.options().dtype(at::kBFloat16));
+  }
   const uint32_t lut_lo = static_cast<uint32_t>(lut & 0xFFFFFFFFu), lut_hi = static_cast<uint32_t>(static_cast<uint64_t>(lut) >> 32);
   if (P == 3 && M == 64 && N == 14336 && K == 5120 && !grouped && splits == 1) {
     launch<2, false, true>(y, ws, counters, x, x_scale, x_scale_stride, planes, scales, row_scale,
@@ -1437,7 +1447,8 @@ torch::Tensor w3_moe(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, 
 
 // The wide kernel; `config` = MT * 1000 + WM * 100 + WN * 10 + STAGES (hibana/kernels/w3.py WIDE).
 torch::Tensor w3_gemm_wide(torch::Tensor x, torch::Tensor x_scale, torch::Tensor planes, torch::Tensor scales, torch::Tensor row_scale,
-                           int64_t lut, int64_t config, int64_t splits, torch::Tensor ws, torch::Tensor counters) {
+                           int64_t lut, int64_t config, int64_t splits, torch::Tensor ws, torch::Tensor counters,
+                           c10::optional<torch::Tensor> out = c10::nullopt) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == at::kFloat8_e4m3fn && x.is_contiguous(), "x must be a contiguous e4m3 CUDA matrix");
   TORCH_CHECK(x_scale.dtype() == at::kFloat && x_scale.is_contiguous() && row_scale.dtype() == at::kFloat, "scales must be contiguous fp32");
   TORCH_CHECK(planes.dtype() == at::kUInt32 && scales.dtype() == at::kByte && ws.dtype() == at::kFloat && counters.dtype() == at::kInt);
@@ -1449,7 +1460,16 @@ torch::Tensor w3_gemm_wide(torch::Tensor x, torch::Tensor x_scale, torch::Tensor
   const bool grouped = x_scale.numel() == static_cast<int64_t>(M) * (K / 32) && K > 32;
   const int x_scale_stride = x_scale.numel() == 1 ? 0 : 1;
   TORCH_CHECK(grouped || x_scale_stride == 0 || x_scale.numel() == M, "x_scale must be a scalar, one per row or one per row and 32-group");
-  auto y = torch::empty({M, N}, x.options().dtype(at::kBFloat16));
+  torch::Tensor y;
+  if (out.has_value()) {
+    y = *out;
+    TORCH_CHECK(y.is_cuda() && y.device() == x.device() && y.dtype() == at::kBFloat16 && y.is_contiguous() && y.dim() == 2 && y.size(0) == M && y.size(1) == N,
+                "w3_gemm_wide: out must be a contiguous [M, N] bf16 CUDA matrix on x's device");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(y.data_ptr()) % alignof(__nv_bfloat162) == 0,
+                "w3_gemm_wide: out must be 4-byte aligned");
+  } else {
+    y = torch::empty({M, N}, x.options().dtype(at::kBFloat16));
+  }
   const uint32_t lut_lo = static_cast<uint32_t>(lut & 0xFFFFFFFFu), lut_hi = static_cast<uint32_t>(static_cast<uint64_t>(lut) >> 32);
 #define W3_WIDE(MT, WM, WN, ST) if (config == MT * 1000 + WM * 100 + WN * 10 + ST) { \
     const int bm = WM * MT * 16, bn = WN * 32; \
@@ -1459,7 +1479,8 @@ torch::Tensor w3_gemm_wide(torch::Tensor x, torch::Tensor x_scale, torch::Tensor
     if (grouped) wide::launch<MT, WM, WN, ST, true>(y, ws, counters, x, x_scale, x_scale_stride, planes, scales, row_scale, lut_lo, lut_hi, M, N, K, static_cast<int>(splits)); \
     else wide::launch<MT, WM, WN, ST, false>(y, ws, counters, x, x_scale, x_scale_stride, planes, scales, row_scale, lut_lo, lut_hi, M, N, K, static_cast<int>(splits)); \
     return y; }
-  W3_WIDE(2, 1, 4, 4) W3_WIDE(2, 2, 4, 4) W3_WIDE(4, 1, 2, 4) W3_WIDE(4, 1, 4, 2) W3_WIDE(4, 1, 4, 3) W3_WIDE(4, 1, 4, 4)
+  W3_WIDE(2, 1, 4, 4) W3_WIDE(2, 2, 4, 4) W3_WIDE(3, 1, 4, 3) W3_WIDE(3, 1, 4, 4)
+  W3_WIDE(4, 1, 2, 4) W3_WIDE(4, 1, 4, 2) W3_WIDE(4, 1, 4, 3) W3_WIDE(4, 1, 4, 4)
   W3_WIDE(4, 2, 4, 3) W3_WIDE(8, 1, 4, 4) W3_WIDE(8, 1, 8, 3)
 #undef W3_WIDE
   TORCH_CHECK(false, "unknown wide configuration ", config);
@@ -1469,7 +1490,11 @@ torch::Tensor w3_gemm_wide(torch::Tensor x, torch::Tensor x_scale, torch::Tensor
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("w3_moe", &w3_moe, "routed experts in the 3-bit format (Flash-Next gated, Nemotron ReLU^2), any row count (SM120/121)");
   m.def("quant_groups", &quant_groups, "per-(row, 32-group) e4m3 quantization of a bf16 matrix");
-  m.def("w3_gemm", &w3_gemm, "3-bit (or 2-bit) weight, e4m3 activation tensor-core GEMM for M <= 64 (SM120/121)");
-  m.def("w3_gemm_wide", &w3_gemm_wide, "the 3-bit GEMM with activations staged in shared memory, any M (SM120/121)");
+  m.def("w3_gemm", &w3_gemm, "3-bit (or 2-bit) weight, e4m3 activation tensor-core GEMM for M <= 64 (SM120/121)",
+        py::arg("x"), py::arg("x_scale"), py::arg("planes"), py::arg("scales"), py::arg("row_scale"),
+        py::arg("lut"), py::arg("splits"), py::arg("ws"), py::arg("counters"), py::arg("out") = c10::nullopt);
+  m.def("w3_gemm_wide", &w3_gemm_wide, "the 3-bit GEMM with activations staged in shared memory, any M (SM120/121)",
+        py::arg("x"), py::arg("x_scale"), py::arg("planes"), py::arg("scales"), py::arg("row_scale"),
+        py::arg("lut"), py::arg("config"), py::arg("splits"), py::arg("ws"), py::arg("counters"), py::arg("out") = c10::nullopt);
   m.def("quant_rows", &quant_rows, "per-row e4m3 quantization of a bf16 matrix");
 }

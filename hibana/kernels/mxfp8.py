@@ -34,6 +34,63 @@ def _small_module():
     return load_cuda_extension("hibana_mxfp8_small", _SMALL_SRC)
 
 
+@functools.cache
+def _sm121_device(index: int) -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability(index)[0] >= 12
+
+
+def sm121_enabled(device: torch.device | int | None = None) -> bool:
+    """True when the target (or current) CUDA device supports SM120/121 native block-32 `mma.mxf8f6f4`."""
+    if not torch.cuda.is_available():
+        return False
+    if device is None:
+        idx = torch.cuda.current_device()
+    elif isinstance(device, torch.device):
+        if device.type != "cuda":
+            return False
+        idx = torch.cuda.current_device() if device.index is None else device.index
+    else:
+        idx = int(device)
+    return _sm121_device(idx)
+
+
+def can_sm121_mxfp8(m: int, n: int, k: int, device: torch.device | int | None = None) -> bool:
+    """True when `(m, n, k)` can dispatch to our native SM120/121 MXFP8 small-M (`M <= 64`) GEMM."""
+    return sm121_enabled(device) and 1 <= m <= 64 and k >= 128 and (k & 127) == 0 and n >= 32 and (n & 31) == 0
+
+
+def quantize_mxfp8_linear_cuda(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Vectorized CUDA BF16 -> MXFP8 quantization with linear `[M, K // 32]` uint8 E8M0 scales."""
+    x_in = x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16)
+    if x_in.stride(-1) != 1 or (x_in.stride(0) & 7) != 0 or (x_in.data_ptr() & 15) != 0:
+        x_in = x_in.contiguous()
+    xq, xs = _small_module().quant_mxfp8_linear(x_in)
+    return xq, xs
+
+
+def mxfp8_sm121_gemm_cuda(
+    x_q: torch.Tensor,
+    x_s: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+    *,
+    out_mode: int = 0,
+    clamp_scale: float = 16.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Native SM120/121 block-32 MXFP8 GEMM (`M <= 64`, linear 2D scales).
+
+    `out_mode`: 0=BF16, 1=FP32, 2=clamped_relu2->BF16, 3=fused clamped_relu2->MXFP8 (linear 2D scales).
+    """
+    xq_in = x_q if (x_q.stride(-1) == 1 and (x_q.stride(0) & 15) == 0 and (x_q.data_ptr() & 15) == 0) else x_q.contiguous()
+    xs_u8 = x_s.view(torch.uint8)
+    xs_in = xs_u8 if (xs_u8.stride(-1) == 1 and (xs_u8.stride(0) & 3) == 0 and (xs_u8.data_ptr() & 3) == 0) else xs_u8.contiguous()
+    w_in = w if (w.stride(-1) == 1 and (w.stride(0) & 15) == 0 and (w.data_ptr() & 15) == 0) else w.contiguous()
+    ws_u8 = w_scale.view(torch.uint8)
+    ws_in = ws_u8 if (ws_u8.stride(-1) == 1 and (ws_u8.stride(0) & 3) == 0 and (ws_u8.data_ptr() & 3) == 0) else ws_u8.contiguous()
+    out, out_s = _small_module().mxfp8_sm121_gemm(xq_in, xs_in, w_in, ws_in, int(out_mode), float(clamp_scale))
+    return out, out_s
+
+
 def mxfp8_small_m_cuda(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -52,7 +109,8 @@ def mxfp8_small_m_cuda(
     w_in = w
     if w_in.stride(-1) != 1 or (w_in.stride(0) & 15) != 0 or (w_in.data_ptr() & 15) != 0:
         w_in = w_in.contiguous()
-    ws_in = w_scale if w_scale.stride(-1) == 1 else w_scale.contiguous()
+    ws_u8 = w_scale.view(torch.uint8)
+    ws_in = ws_u8 if (ws_u8.stride(-1) == 1 and (ws_u8.stride(0) & 3) == 0 and (ws_u8.data_ptr() & 3) == 0) else ws_u8.contiguous()
     return _small_module().mxfp8_small_m(
         x_in, w_in, ws_in, bool(act_relu2), float(clamp_scale), out_dtype == torch.float32
     )
@@ -408,12 +466,23 @@ class Mxfp8Linear:
     def forward_quantized(
         self,
         x_q: torch.Tensor,
-        x_s_swizzled: torch.Tensor,
+        x_s: torch.Tensor,
         out_dtype: torch.dtype = torch.bfloat16,
     ) -> torch.Tensor:
-        """Run prefill `torch._scaled_mm` on pre-quantized MXFP8 activations `(x_q, x_s_swizzled)`."""
+        """Run MXFP8 GEMM on pre-quantized activations `(x_q, x_s)` (linear 2D scales on SM120/121 for `M <= 64`,
+        or 128x4 swizzled 1D scales via `torch._scaled_mm`)."""
         if out_dtype not in (torch.bfloat16, torch.float32):
             raise ValueError(f"unsupported out_dtype {out_dtype!r}; expected bfloat16 or float32")
+        if x_q.shape[0] == 0:
+            return torch.empty((0, self.out_features), dtype=out_dtype, device=x_q.device)
+        if x_s.ndim == 2:
+            if x_q.is_cuda and can_sm121_mxfp8(x_q.shape[0], self.out_features, self.in_features, x_q.device):
+                out, _ = mxfp8_sm121_gemm_cuda(
+                    x_q, x_s, self.weight, self.weight_scale,
+                    out_mode=(1 if out_dtype == torch.float32 else 0),
+                )
+                return out
+            x_s = swizzle_e8m0_128x4(x_s.view(torch.uint8))
         scale_b = self.weight_scale_swizzled
         if scale_b is None:
             scale_b = swizzle_e8m0_128x4(self.weight_scale)
@@ -422,10 +491,29 @@ class Mxfp8Linear:
         return torch._scaled_mm(
             x_q,
             self.weight.T,
-            scale_a=x_s_swizzled.view(torch.float8_e8m0fnu),
+            scale_a=x_s.view(torch.float8_e8m0fnu),
             scale_b=scale_b,
             out_dtype=out_dtype,
         )
+
+    def forward_quantized_relu2_mxfp8(
+        self,
+        x_q: torch.Tensor,
+        x_s: torch.Tensor,
+        clamp_scale: float = 16.0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fused MXFP8 GEMM + `clamped_relu2` -> MXFP8 output (linear 2D scales on SM120/121 `M <= 64`)."""
+        if x_q.shape[0] == 0:
+            q0 = torch.empty((0, self.out_features), dtype=torch.float8_e4m3fn, device=x_q.device)
+            if x_s.ndim == 2:
+                return q0, torch.empty((0, self.out_features // 32), dtype=torch.uint8, device=x_q.device)
+            return q0, torch.empty((0,), dtype=torch.float8_e8m0fnu, device=x_q.device)
+        if x_s.ndim == 2 and x_q.is_cuda and can_sm121_mxfp8(x_q.shape[0], self.out_features, self.in_features, x_q.device):
+            return mxfp8_sm121_gemm_cuda(
+                x_q, x_s, self.weight, self.weight_scale, out_mode=3, clamp_scale=clamp_scale
+            )
+        h = self.forward_quantized(x_q, x_s)
+        return clamped_relu2_mxfp8(h, clamp_scale=clamp_scale, swizzled=True)
 
     def forward_relu2(self, x: torch.Tensor, clamp_scale: float = 16.0) -> torch.Tensor:
         """Linear projection followed by fused `clamped_relu2(clamp_scale)` (K12)."""
@@ -438,6 +526,12 @@ class Mxfp8Linear:
             return _small_m_gemm(x2, self.weight, self.weight_scale, act_relu2=True, clamp_scale=clamp_scale).view(
                 *lead, self.out_features
             )
+        if m <= 64 and can_sm121_mxfp8(m, self.out_features, k, x2.device) and x2.dtype == torch.bfloat16:
+            x_q, x_s = quantize_mxfp8_linear_cuda(x2)
+            out, _ = mxfp8_sm121_gemm_cuda(
+                x_q, x_s, self.weight, self.weight_scale, out_mode=2, clamp_scale=clamp_scale
+            )
+            return out.view(*lead, self.out_features)
         return clamped_relu2(self(x2), clamp_scale).view(*lead, self.out_features)
 
     def __call__(
@@ -453,8 +547,9 @@ class Mxfp8Linear:
             lead = x_q.shape[:-1]
             if x_q.numel() == 0:
                 return torch.empty((*lead, self.out_features), dtype=out_dtype, device=x_q.device)
+            x_s2 = x_s.reshape(-1, x_s.shape[-1]) if x_s.ndim > 2 else x_s
             return self.forward_quantized(
-                x_q.reshape(-1, x_q.shape[-1]), x_s, out_dtype=out_dtype
+                x_q.reshape(-1, x_q.shape[-1]), x_s2, out_dtype=out_dtype
             ).view(*lead, self.out_features)
 
         lead = x.shape[:-1]
@@ -475,6 +570,9 @@ class Mxfp8Linear:
             return _small_m_gemm(x2, self.weight, self.weight_scale, out_dtype=out_dtype).view(
                 *lead, self.out_features
             )
+        if m <= 64 and can_sm121_mxfp8(m, self.out_features, k, x2.device) and x2.dtype == torch.bfloat16:
+            x_q, x_s = quantize_mxfp8_linear_cuda(x2)
+            return self.forward_quantized(x_q, x_s, out_dtype=out_dtype).view(*lead, self.out_features)
         if self.out_features % 128 == 0 and (k // 32) % 4 == 0:
             x_q, x_s = quantize_mxfp8(x2, swizzled=True)
             return self.forward_quantized(x_q, x_s, out_dtype=out_dtype).view(*lead, self.out_features)
@@ -492,6 +590,14 @@ def dense_clamped_relu2_ffn(
     m = x2.shape[0]
     if m == 0:
         return torch.empty((*lead, w2.out_features), dtype=torch.bfloat16, device=x.device)
+    if (
+        x2.is_cuda and 33 <= m <= 64 and x2.dtype == torch.bfloat16
+        and can_sm121_mxfp8(m, w1.out_features, w1.in_features, x2.device)
+        and can_sm121_mxfp8(m, w2.out_features, w2.in_features, x2.device)
+    ):
+        x_q, x_s = quantize_mxfp8_linear_cuda(x2)
+        hq, hs = w1.forward_quantized_relu2_mxfp8(x_q, x_s, clamp_scale=clamp_scale)
+        return w2.forward_quantized(hq, hs).view(*lead, w2.out_features)
     if x2.is_cuda and m > 32 and w2.out_features % 128 == 0 and (w2.in_features // 32) % 4 == 0:
         h = w1(x2)
         hq, hs = clamped_relu2_mxfp8(h, clamp_scale=clamp_scale, swizzled=True)

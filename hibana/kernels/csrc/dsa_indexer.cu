@@ -268,7 +268,7 @@ __device__ __forceinline__ void fp8x16_to_f2(uint4 v, float2 out[8]) {
 // Decode / Verify / General warp-parallel ReLU MQA FP8 scorer.
 // Grid: (num_rows, cdiv(max_len, 256)), Block: 128 threads (4 warps).
 // Within a warp: 4 keys per step (8 lanes per key, 16 bytes = uint4 per lane).
-template <bool kPageOne, typename ROW_T, typename POS_T>
+template <bool kPageOne, bool kWriteMaskedInf, typename ROW_T, typename POS_T>
 __global__ void __launch_bounds__(128) dsa_score_warp_kernel(
     const uint8_t* __restrict__ q_fp8, int64_t qf_s0, int64_t qf_s1,
     const float* __restrict__ w_scaled, int64_t w_s0,
@@ -297,9 +297,11 @@ __global__ void __launch_bounds__(128) dsa_score_warp_kernel(
   float* out_row = scores + static_cast<int64_t>(blockIdx.x) * sc_s0;
 
   if (g_block >= valid_len) {
-    for (int i = tid; i < 256; i += blockDim.x) {
-      int g = g_block + i;
-      if (g < max_len) out_row[g] = -CUDART_INF_F;
+    if constexpr (kWriteMaskedInf) {
+      for (int i = tid; i < 256; i += blockDim.x) {
+        int g = g_block + i;
+        if (g < max_len) out_row[g] = -CUDART_INF_F;
+      }
     }
     return;
   }
@@ -330,7 +332,9 @@ __global__ void __launch_bounds__(128) dsa_score_warp_kernel(
   for (int step = 0; step < 16; ++step) {
     const int g = warp_start + step * 4 + sub_id;
     if (g >= valid_len) {
-      if (g < max_len && sub_lane == 0) out_row[g] = -CUDART_INF_F;
+      if constexpr (kWriteMaskedInf) {
+        if (g < max_len && sub_lane == 0) out_row[g] = -CUDART_INF_F;
+      }
       continue;
     }
     const uint32_t slot = static_cast<uint32_t>(__ldg(kv_indices + base + g));
@@ -364,6 +368,129 @@ __global__ void __launch_bounds__(128) dsa_score_warp_kernel(
     }
     if (sub_lane == 0) {
       out_row[g] = total * k_scale;
+    }
+  }
+}
+
+// Sequence-grouped CUDA-graph-safe verify scorer: streams each sequence's page_aux ONCE across all kSteps verify rows.
+// Grid: (num_seqs, cdiv(max_len, 256)), Block: 128 threads (4 warps). Bit-identical FP32 FMA order to dsa_score_warp_kernel.
+template <bool kPageOne, bool kWriteMaskedInf, int kSteps, typename ROW_T, typename POS_T>
+__global__ void __launch_bounds__(128) dsa_score_verify_kernel(
+    const uint8_t* __restrict__ q_fp8, int64_t qf_s0, int64_t qf_s1,
+    const float* __restrict__ w_scaled, int64_t w_s0,
+    const uint8_t* __restrict__ page_aux, int64_t page_size, int64_t aux_s0, int64_t aux_s1,
+    const int32_t* __restrict__ kv_indices, const int32_t* __restrict__ kv_indptr,
+    const ROW_T* __restrict__ row_seq, const POS_T* __restrict__ positions,
+    float* __restrict__ scores, int64_t sc_s0, int64_t row_offset, int max_len) {
+  __shared__ float2 q_smem[kSteps][IDX_HEADS][8][9];
+  __shared__ float w_smem[kSteps][IDX_HEADS];
+
+  const int local_row0 = static_cast<int>(blockIdx.x) * kSteps;
+  const int64_t global_row0 = row_offset + local_row0;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int sub_id = lane >> 3;     // 0..3 key in step
+  const int sub_lane = lane & 7;    // 0..7 (16 bytes each -> 128 bytes)
+
+  const int seq = static_cast<int>(row_seq[global_row0]);
+  const int32_t base = kv_indptr[seq];
+  const int32_t seq_cap = kv_indptr[seq + 1] - base;
+
+  int valid_len[kSteps];
+  int max_valid = 0;
+#pragma unroll
+  for (int s = 0; s < kSteps; ++s) {
+    const int64_t pos = static_cast<int64_t>(positions[global_row0 + s]);
+    const int cl = pos < 0 ? 0 : static_cast<int>(min(pos + 1, static_cast<int64_t>(seq_cap)));
+    valid_len[s] = min(cl, max_len);
+    max_valid = max(max_valid, valid_len[s]);
+  }
+
+  const int g_block = blockIdx.y * 256;
+  if (g_block >= max_valid) {
+    if constexpr (kWriteMaskedInf) {
+      for (int s = 0; s < kSteps; ++s) {
+        float* out_row = scores + static_cast<int64_t>(local_row0 + s) * sc_s0;
+        for (int i = tid; i < 256; i += blockDim.x) {
+          int g = g_block + i;
+          if (g < max_len) out_row[g] = -CUDART_INF_F;
+        }
+      }
+    }
+    return;
+  }
+
+  // Cooperatively load and convert all kSteps x 4 heads of Q into smem ONCE.
+  for (int idx = tid; idx < kSteps * IDX_HEADS * 8; idx += 128) {
+    const int s = idx >> 5;
+    const int h = (idx >> 3) & 3;
+    const int sl = idx & 7;
+    const int64_t r = global_row0 + s;
+    const uint4 qv = __ldg(reinterpret_cast<const uint4*>(q_fp8 + r * qf_s0 + h * qf_s1 + sl * 16));
+    float2 qf[8];
+    fp8x16_to_f2(qv, qf);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) q_smem[s][h][i][sl] = qf[i];
+    if (sl == 0) w_smem[s][h] = __ldg(w_scaled + r * w_s0 + h);
+  }
+  __syncthreads();
+
+  const int warp_start = g_block + warp * 64;
+  const uint32_t ps32 = static_cast<uint32_t>(page_size);
+  const uint32_t sub_mask = 0xffu << (sub_id * 8);
+  for (int step = 0; step < 16; ++step) {
+    const int g = warp_start + step * 4 + sub_id;
+    if (g >= max_valid) {
+      if constexpr (kWriteMaskedInf) {
+        if (g < max_len && sub_lane == 0) {
+#pragma unroll
+          for (int s = 0; s < kSteps; ++s) {
+            scores[static_cast<int64_t>(local_row0 + s) * sc_s0 + g] = -CUDART_INF_F;
+          }
+        }
+      }
+      continue;
+    }
+    const uint32_t slot = static_cast<uint32_t>(__ldg(kv_indices + base + g));
+    const uint8_t* aux_row = kPageOne
+        ? (page_aux + static_cast<int64_t>(slot) * aux_s0)
+        : (page_aux + static_cast<int64_t>(slot / ps32) * aux_s0 + static_cast<int64_t>(slot % ps32) * aux_s1);
+    const uint32_t* kp32 = reinterpret_cast<const uint32_t*>(aux_row + sub_lane * 16);
+    const uint4 kv = make_uint4(kp32[0], kp32[1], kp32[2], kp32[3]);
+    const float k_scale = (sub_lane == 0) ? *reinterpret_cast<const float*>(aux_row + IDX_DIM) : 0.0f;
+
+    float2 kf[8];
+    fp8x16_to_f2(kv, kf);
+
+#pragma unroll
+    for (int s = 0; s < kSteps; ++s) {
+      if (g < valid_len[s]) {
+        float total = 0.0f;
+#pragma unroll
+        for (int h = 0; h < IDX_HEADS; ++h) {
+          float d = 0.0f;
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            const float2 qf2 = q_smem[s][h][i][sub_lane];
+            d = fmaf(qf2.x, kf[i].x, d);
+            d = fmaf(qf2.y, kf[i].y, d);
+          }
+          d += __shfl_xor_sync(sub_mask, d, 4);
+          d += __shfl_xor_sync(sub_mask, d, 2);
+          d += __shfl_xor_sync(sub_mask, d, 1);
+          if (sub_lane == 0) {
+            total = fmaf(w_smem[s][h], fmaxf(d, 0.0f), total);
+          }
+        }
+        if (sub_lane == 0) {
+          scores[static_cast<int64_t>(local_row0 + s) * sc_s0 + g] = total * k_scale;
+        }
+      } else if constexpr (kWriteMaskedInf) {
+        if (g < max_len && sub_lane == 0) {
+          scores[static_cast<int64_t>(local_row0 + s) * sc_s0 + g] = -CUDART_INF_F;
+        }
+      }
     }
   }
 }
@@ -1114,9 +1241,13 @@ inline void dispatch_wb(const torch::Tensor& t, FN&& fn) {
 }
 
 inline void unpack_page_aux(const torch::Tensor& pa, int64_t& page_size, int64_t& aux_s0, int64_t& aux_s1) {
+  TORCH_CHECK(pa.dim() == 2 || pa.dim() == 3, "dsa_indexer: page_aux must be 2D or 3D");
   page_size = (pa.dim() == 3) ? pa.size(1) : 1;
   aux_s0 = pa.stride(0);
   aux_s1 = (pa.dim() == 3) ? pa.stride(1) : 0;
+  TORCH_CHECK(((reinterpret_cast<uintptr_t>(pa.data_ptr()) & 3) == 0) &&
+                  ((aux_s0 & 3) == 0) && ((aux_s1 & 3) == 0),
+              "dsa_indexer: page_aux rows must be 4-byte aligned");
 }
 
 template <typename FN>
@@ -1218,7 +1349,9 @@ void score_mqa_warp(
     torch::Tensor q_fp8, torch::Tensor w_scaled, torch::Tensor page_aux,
     torch::Tensor kv_indices, torch::Tensor kv_indptr,
     torch::Tensor row_seq, torch::Tensor positions,
-    torch::Tensor scores, int64_t row_offset, int64_t chunk_rows, int64_t max_len) {
+    torch::Tensor scores, int64_t row_offset, int64_t chunk_rows, int64_t max_len,
+    bool write_masked_inf = true) {
+  TORCH_CHECK(max_len >= 0 && chunk_rows >= 0, "score_mqa_warp: max_len and chunk_rows must be non-negative");
   if (chunk_rows == 0 || max_len == 0) return;
   const c10::cuda::CUDAGuard guard(q_fp8.device());
   int64_t page_size, aux_s0, aux_s1;
@@ -1229,13 +1362,99 @@ void score_mqa_warp(
   dispatch_row_pos(row_seq, positions, [&](auto row_dummy, auto pos_dummy) {
     using ROW_T = decltype(row_dummy);
     using POS_T = decltype(pos_dummy);
-    auto kernel = (page_size == 1) ? dsa_score_warp_kernel<true, ROW_T, POS_T> : dsa_score_warp_kernel<false, ROW_T, POS_T>;
-    kernel<<<grid, 128, 0, stream>>>(
-        reinterpret_cast<const uint8_t*>(q_fp8.data_ptr()), q_fp8.stride(0), q_fp8.stride(1),
-        w_scaled.data_ptr<float>(), w_scaled.stride(0), page_aux.data_ptr<uint8_t>(), page_size, aux_s0, aux_s1,
-        kv_indices.data_ptr<int32_t>(), kv_indptr.data_ptr<int32_t>(),
-        row_seq.data_ptr<ROW_T>(), positions.data_ptr<POS_T>(),
-        scores.data_ptr<float>(), scores.stride(0), row_offset, static_cast<int>(max_len));
+    auto launch = [&](auto page_tag, auto wi_tag) {
+      auto kernel = dsa_score_warp_kernel<decltype(page_tag)::value, decltype(wi_tag)::value, ROW_T, POS_T>;
+      kernel<<<grid, 128, 0, stream>>>(
+          reinterpret_cast<const uint8_t*>(q_fp8.data_ptr()), q_fp8.stride(0), q_fp8.stride(1),
+          w_scaled.data_ptr<float>(), w_scaled.stride(0), page_aux.data_ptr<uint8_t>(), page_size, aux_s0, aux_s1,
+          kv_indices.data_ptr<int32_t>(), kv_indptr.data_ptr<int32_t>(),
+          row_seq.data_ptr<ROW_T>(), positions.data_ptr<POS_T>(),
+          scores.data_ptr<float>(), scores.stride(0), row_offset, static_cast<int>(max_len));
+    };
+    if (page_size == 1) {
+      if (write_masked_inf) launch(std::true_type{}, std::true_type{});
+      else launch(std::true_type{}, std::false_type{});
+    } else {
+      if (write_masked_inf) launch(std::false_type{}, std::true_type{});
+      else launch(std::false_type{}, std::false_type{});
+    }
+  });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void score_mqa_verify(
+    torch::Tensor q_fp8, torch::Tensor w_scaled, torch::Tensor page_aux,
+    torch::Tensor kv_indices, torch::Tensor kv_indptr,
+    torch::Tensor row_seq, torch::Tensor positions,
+    torch::Tensor scores, int64_t row_offset, int64_t chunk_rows, int64_t max_len,
+    int64_t verify_steps, bool write_masked_inf = true) {
+  TORCH_CHECK(max_len >= 0 && chunk_rows >= 0, "score_mqa_verify: max_len and chunk_rows must be non-negative");
+  if (chunk_rows == 0 || max_len == 0) return;
+  TORCH_CHECK(verify_steps >= 2 && verify_steps <= 8 && (chunk_rows % verify_steps == 0),
+              "score_mqa_verify: verify_steps must be in [2, 8] and divide chunk_rows");
+  TORCH_CHECK(row_offset % verify_steps == 0,
+              "score_mqa_verify: row_offset must be a multiple of verify_steps");
+  const auto dev = q_fp8.device();
+  TORCH_CHECK(q_fp8.is_cuda() && q_fp8.dim() == 3 && q_fp8.size(1) == IDX_HEADS && q_fp8.size(2) == IDX_DIM &&
+                  q_fp8.stride(2) == 1 && (q_fp8.stride(0) % 16 == 0) && (q_fp8.stride(1) % 16 == 0) &&
+                  (reinterpret_cast<uintptr_t>(q_fp8.data_ptr()) % 16 == 0),
+              "score_mqa_verify: q_fp8 must be a 16B-aligned [T, 4, 128] CUDA tensor");
+  TORCH_CHECK(row_offset >= 0 && chunk_rows > 0 && row_offset <= q_fp8.size(0) - chunk_rows,
+              "score_mqa_verify: row range out of bounds");
+  TORCH_CHECK(w_scaled.is_cuda() && w_scaled.device() == dev && w_scaled.dtype() == torch::kFloat32 &&
+                  w_scaled.dim() == 2 && w_scaled.size(0) >= row_offset + chunk_rows && w_scaled.size(1) == IDX_HEADS &&
+                  w_scaled.stride(1) == 1,
+              "score_mqa_verify: w_scaled must be [>=T, 4] fp32 CUDA tensor");
+  TORCH_CHECK(page_aux.is_cuda() && page_aux.device() == dev && page_aux.dtype() == torch::kUInt8 &&
+                  (page_aux.dim() == 2 || page_aux.dim() == 3) &&
+                  page_aux.stride(-1) == 1 && page_aux.size(-1) == AUX_ROW_BYTES,
+              "score_mqa_verify: page_aux layout mismatch");
+  TORCH_CHECK(kv_indices.is_cuda() && kv_indices.device() == dev && kv_indices.dtype() == torch::kInt32 && kv_indices.is_contiguous() &&
+                  kv_indptr.is_cuda() && kv_indptr.device() == dev && kv_indptr.dtype() == torch::kInt32 && kv_indptr.is_contiguous() &&
+                  row_seq.is_cuda() && row_seq.device() == dev && row_seq.is_contiguous() && row_seq.numel() >= row_offset + chunk_rows &&
+                  positions.is_cuda() && positions.device() == dev && positions.is_contiguous() && positions.numel() >= row_offset + chunk_rows,
+              "score_mqa_verify: index/row_seq/positions must be contiguous CUDA tensors on q_fp8's device");
+  TORCH_CHECK(scores.is_cuda() && scores.device() == dev && scores.dtype() == torch::kFloat32 && scores.dim() == 2 &&
+                  scores.stride(1) == 1 && scores.size(0) >= chunk_rows && scores.size(1) >= max_len,
+              "score_mqa_verify: scores must be [>=chunk_rows, >=max_len] fp32 CUDA tensor on q_fp8's device");
+  const c10::cuda::CUDAGuard guard(dev);
+  int64_t page_size, aux_s0, aux_s1;
+  unpack_page_aux(page_aux, page_size, aux_s0, aux_s1);
+  auto stream = c10::cuda::getCurrentCUDAStream(q_fp8.device().index());
+  const int64_t num_seqs = chunk_rows / verify_steps;
+  dim3 grid(static_cast<unsigned int>(num_seqs), static_cast<unsigned int>((max_len + 255) / 256));
+
+  dispatch_row_pos(row_seq, positions, [&](auto row_dummy, auto pos_dummy) {
+    using ROW_T = decltype(row_dummy);
+    using POS_T = decltype(pos_dummy);
+    auto dispatch_steps = [&](auto page_tag, auto wi_tag) {
+      auto launch = [&](auto steps_tag) {
+        auto kernel = dsa_score_verify_kernel<decltype(page_tag)::value, decltype(wi_tag)::value,
+                                              decltype(steps_tag)::value, ROW_T, POS_T>;
+        kernel<<<grid, 128, 0, stream>>>(
+            reinterpret_cast<const uint8_t*>(q_fp8.data_ptr()), q_fp8.stride(0), q_fp8.stride(1),
+            w_scaled.data_ptr<float>(), w_scaled.stride(0), page_aux.data_ptr<uint8_t>(), page_size, aux_s0, aux_s1,
+            kv_indices.data_ptr<int32_t>(), kv_indptr.data_ptr<int32_t>(),
+            row_seq.data_ptr<ROW_T>(), positions.data_ptr<POS_T>(),
+            scores.data_ptr<float>(), scores.stride(0), row_offset, static_cast<int>(max_len));
+      };
+      switch (verify_steps) {
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 5: launch(std::integral_constant<int, 5>{}); break;
+        case 6: launch(std::integral_constant<int, 6>{}); break;
+        case 7: launch(std::integral_constant<int, 7>{}); break;
+        case 8: launch(std::integral_constant<int, 8>{}); break;
+      }
+    };
+    if (page_size == 1) {
+      if (write_masked_inf) dispatch_steps(std::true_type{}, std::true_type{});
+      else dispatch_steps(std::true_type{}, std::false_type{});
+    } else {
+      if (write_masked_inf) dispatch_steps(std::false_type{}, std::true_type{});
+      else dispatch_steps(std::false_type{}, std::false_type{});
+    }
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -1246,6 +1465,7 @@ void score_mqa_mma(
     torch::Tensor row_seq, torch::Tensor positions,
     torch::Tensor scores, torch::Tensor tiles, torch::Tensor num_tiles_buf,
     int64_t row_offset, int64_t chunk_rows, int64_t max_len, bool write_masked_inf) {
+  TORCH_CHECK(max_len >= 0 && chunk_rows >= 0, "score_mqa_mma: max_len and chunk_rows must be non-negative");
   if (chunk_rows == 0 || max_len == 0) return;
   const c10::cuda::CUDAGuard guard(q_fp8.device());
   const int dev_idx = q_fp8.device().index();
@@ -1569,7 +1789,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("layernorm_bf16", &layernorm_bf16);
   m.def("fused_q_quant_scale", &fused_q_quant_scale);
   m.def("fused_k_norm_scatter", &fused_k_norm_scatter);
-  m.def("score_mqa_warp", &score_mqa_warp);
+  m.def("score_mqa_warp", &score_mqa_warp,
+        py::arg("q_fp8"), py::arg("w_scaled"), py::arg("page_aux"),
+        py::arg("kv_indices"), py::arg("kv_indptr"), py::arg("row_seq"), py::arg("positions"),
+        py::arg("scores"), py::arg("row_offset"), py::arg("chunk_rows"), py::arg("max_len"),
+        py::arg("write_masked_inf") = true);
+  m.def("score_mqa_verify", &score_mqa_verify,
+        py::arg("q_fp8"), py::arg("w_scaled"), py::arg("page_aux"),
+        py::arg("kv_indices"), py::arg("kv_indptr"), py::arg("row_seq"), py::arg("positions"),
+        py::arg("scores"), py::arg("row_offset"), py::arg("chunk_rows"), py::arg("max_len"),
+        py::arg("verify_steps"), py::arg("write_masked_inf") = true);
   m.def("score_mqa_mma", &score_mqa_mma);
   m.def("topk_2048", &topk_2048);
   m.def("topk_2048_split", &topk_2048_split);

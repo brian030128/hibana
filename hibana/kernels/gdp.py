@@ -296,6 +296,27 @@ class AcceptedState:
     def run(self, pool, slots: torch.Tensor, counts: torch.Tensor) -> None:
         gdp_commit(pool.ssm_all, self.raw_k, self.raw_v, self.gates, self.betas, slots, counts)
 
+    def commit_conv(self, pool, conv_windows_all: torch.Tensor, slots: torch.Tensor, counts: torch.Tensor) -> bool:
+        """Fused graph-safe conv-window commit across all GDP layers; skips padded rows (`count == 0`)."""
+        conv_all = pool.conv_all
+        if not (
+            conv_all.is_cuda and conv_windows_all.is_cuda and slots.is_cuda and counts.is_cuda
+            and conv_windows_all.device == conv_all.device and slots.device == conv_all.device and counts.device == conv_all.device
+            and conv_all.ndim == 4 and conv_windows_all.ndim == 5 and conv_all.shape[0] > 0
+            and conv_all.shape[1] > 0 and conv_windows_all.shape[2] > 0
+            and slots.numel() == counts.numel() and conv_windows_all.shape[1] >= slots.numel()
+            and conv_all.shape[0] == conv_windows_all.shape[0] and conv_all.shape[2:] == conv_windows_all.shape[3:]
+            and conv_all.dtype == conv_windows_all.dtype
+        ):
+            return False
+        if slots.numel() == 0:
+            return True
+        if not (conv_all[0, 0].is_contiguous() and conv_windows_all[0, 0, 0].is_contiguous()):
+            return False
+        from hibana.kernels.mamba2 import commit_conv as _commit_conv
+        _commit_conv(conv_all, conv_windows_all, slots.contiguous(), counts.contiguous())
+        return True
+
 
 def rms_norm_gated(
     x: torch.Tensor,

@@ -15,7 +15,7 @@ from hibana.engine.context import ForwardContext
 from hibana.engine.contracts import ForwardResult
 from hibana.kernels import w3, w3_moe
 from hibana.kernels.dsa_indexer import INDEX_TOPK
-from hibana.kernels.mxfp8 import Mxfp8Linear, quantize_mxfp8
+from hibana.kernels.mxfp8 import Mxfp8Linear, sm121_enabled, quantize_mxfp8
 from hibana.model.gdn_plan import prepare_gdn_prefill
 from hibana.model.nemochonk.attention import NemoChonkAttention
 from hibana.model.nemochonk.config import (
@@ -126,17 +126,25 @@ class NemoChonkDecoderBlock(nn.Module):
             return False
         return ffn.can_prequantize_input()
 
+    def _linear_scales(self, streams: torch.Tensor) -> bool:
+        t = streams.shape[0]
+        return streams.is_cuda and 1 <= t <= 64 and sm121_enabled(streams.device) and self.attention_norm.numel() >= 128 and (self.attention_norm.numel() & 127) == 0
+
     def read_entry(self, streams: torch.Tensor, eps: float):
         """Read this block's mixer (and optional shortcut MoE) inputs directly from `streams`."""
-        quant1 = self._mixer_can_quantize(streams.shape[0])
+        t = streams.shape[0]
+        quant1 = self._mixer_can_quantize(t)
         moe = self.shortcut_moe
         kw = (
-            dict(read_logit2=moe.shortcut_moe_reader.logits, weight2=moe.shortcut_moe_pre_norm, eps2=eps, store_normed2=True, quantize2=False)
+            dict(
+                read_logit2=moe.shortcut_moe_reader.logits, weight2=moe.shortcut_moe_pre_norm,
+                eps2=eps, store_normed2=True, quantize2=moe.can_prequantize_routed(t),
+            )
             if moe is not None else {}
         )
         _, res1, res2 = wide_write_read_norm(
             streams, self.attention_connection.read_logits, self.attention_norm,
-            eps1=eps, store_normed1=True, quantize1=quant1, **kw,
+            eps1=eps, store_normed1=True, quantize1=quant1, swizzle_scales=not self._linear_scales(streams), **kw,
         )
         return res1, (res2 if moe is not None else None)
 
@@ -149,13 +157,16 @@ class NemoChonkDecoderBlock(nn.Module):
         if next_block is not None:
             moe = next_block.shortcut_moe
             kw = (
-                dict(read_logits2=moe.shortcut_moe_reader.logits, weight2=moe.shortcut_moe_pre_norm, eps2=eps, quantize2=False)
+                dict(
+                    read_logits2=moe.shortcut_moe_reader.logits, weight2=moe.shortcut_moe_pre_norm,
+                    eps2=eps, quantize2=moe.can_prequantize_routed(t),
+                )
                 if moe is not None else {}
             )
             streams, res1, res2 = conn.write_and_read_norm(
                 streams, update, next_block.attention_connection.read_logits, next_block.attention_norm,
                 eps1=eps, quantize1=next_block._mixer_can_quantize(t), extra_update=extra_update,
-                inplace_write=not capture, **kw,
+                swizzle_scales=not next_block._linear_scales(streams), inplace_write=not capture, **kw,
             )
             return streams, (res1, res2 if moe is not None else None), None
 
@@ -180,13 +191,14 @@ class NemoChonkDecoderBlock(nn.Module):
         ffn_quant = self._ffn_can_quantize(t)
         streams, (ffn_in, ffn_q), _ = self.attention_connection.write_and_read_norm(
             streams, mixer_out, self.ffn_connection.read_logits, self.ffn_norm,
-            eps1=eps, quantize1=ffn_quant, store_normed1=not ffn_quant, inplace_write=not capture,
+            eps1=eps, quantize1=ffn_quant, store_normed1=not ffn_quant,
+            swizzle_scales=not self._linear_scales(streams), inplace_write=not capture,
         )
         if self.dense_ffn is not None:
             ffn_out, extra = self.dense_ffn(ffn_in, prequantized=ffn_q), None
         else:
             assert self.shortcut_moe is not None and moe_res is not None
-            extra = self.shortcut_moe.forward_routed(moe_res[0], ctx)
+            extra = self.shortcut_moe.forward_routed(moe_res[0], ctx, prequantized=moe_res[1])
             ffn_out = self.shortcut_moe.forward_shared(ffn_in, prequantized=ffn_q)
         return self._write_and_read_next(streams, self.ffn_connection, ffn_out, extra, next_block, readout, final_norm, eps, capture=capture)
 
@@ -282,34 +294,56 @@ class NemoChonk(nn.Module):
         return out
 
     @torch.inference_mode()
-    def head_logits(self, normed: torch.Tensor) -> torch.Tensor:
-        """Project normalized `[T, hidden]` rows to `[T, vocab_size]` FP32 logits."""
+    def head_logits(self, normed: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
+        """Project normalized `[T, hidden]` rows to `[T, vocab_size]` logits (BF16 on W3 head, FP32 otherwise)."""
         t = normed.shape[0]
         if t == 0:
-            return torch.empty((0, self.vocab_size), dtype=torch.float32, device=normed.device)
+            if out is not None:
+                return out[:0]
+            dtype = torch.bfloat16 if (self.lm_head_w3 is not None and w3.enabled()) else torch.float32
+            return torch.empty((0, self.vocab_size), dtype=dtype, device=normed.device)
         if self.lm_head_w3 is not None and 1 <= t <= w3.NARROW_ROWS and w3.enabled():
             x = normed.to(torch.bfloat16) if normed.dtype != torch.bfloat16 else normed
-            return w3.w3_linear(x, self.lm_head_w3).float()
+            if out is not None and out.dtype == torch.bfloat16:
+                return w3.w3_linear(x, self.lm_head_w3, out=out)
+            y = w3.w3_linear(x, self.lm_head_w3)
+            if out is not None:
+                out.copy_(y)
+                return out
+            return y
         if self.lm_head is not None:
             x = normed.to(torch.bfloat16) if normed.dtype != torch.bfloat16 else normed
             if t <= self.LOGITS_CHUNK_ROWS:
-                return self.lm_head(x, out_dtype=torch.float32)
-            out = torch.empty((t, self.vocab_size), dtype=torch.float32, device=x.device)
+                y = self.lm_head(x, out_dtype=torch.float32)
+                if out is not None:
+                    out.copy_(y)
+                    return out
+                return y
+            dst = out if out is not None else torch.empty((t, self.vocab_size), dtype=torch.float32, device=x.device)
             for s in range(0, t, self.LOGITS_CHUNK_ROWS):
                 e = min(t, s + self.LOGITS_CHUNK_ROWS)
-                out[s:e].copy_(self.lm_head(x[s:e], out_dtype=torch.float32))
-            return out
+                dst[s:e].copy_(self.lm_head(x[s:e], out_dtype=torch.float32))
+            return dst
         if self.output_weight is None:
             raise RuntimeError("NemoChonk output head has not been loaded")
         x = normed.to(self.output_weight.dtype) if normed.dtype != self.output_weight.dtype else normed
         w_t = self.output_weight.t()
         if t <= self.LOGITS_CHUNK_ROWS:
-            return torch.mm(x, w_t, out_dtype=torch.float32)
-        out = torch.empty((t, self.vocab_size), dtype=torch.float32, device=x.device)
+            if out is not None and out.dtype == torch.float32:
+                return torch.mm(x, w_t, out_dtype=torch.float32, out=out)
+            y = torch.mm(x, w_t, out_dtype=torch.float32)
+            if out is not None:
+                out.copy_(y)
+                return out
+            return y
+        dst = out if out is not None else torch.empty((t, self.vocab_size), dtype=torch.float32, device=x.device)
         for s in range(0, t, self.LOGITS_CHUNK_ROWS):
             e = min(t, s + self.LOGITS_CHUNK_ROWS)
-            torch.mm(x[s:e], w_t, out_dtype=torch.float32, out=out[s:e])
-        return out
+            if dst.dtype == torch.float32:
+                torch.mm(x[s:e], w_t, out_dtype=torch.float32, out=dst[s:e])
+            else:
+                dst[s:e].copy_(torch.mm(x[s:e], w_t, out_dtype=torch.float32))
+        return dst
 
     def attach_calibrated(self, calibrated, log=print, *, include_lm_head: bool = False) -> str:
         """Attach calibrated 3-bit decode copies (`hibana/weights/nemochonk_w3_import.py`) for <=64-row decode/verify."""
@@ -379,9 +413,15 @@ class NemoChonk(nn.Module):
 
     @torch.inference_mode()
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
-        """Project `[T, hidden]` or `[T, 3 * hidden]` wide residual streams to `[T, vocab_size]` FP32 logits."""
+        """Project `[T, hidden]` or `[T, 3 * hidden]` wide residual streams to `[T, vocab_size]` logits."""
         normed = self.wide_residual_readout.read_normed(hidden, self.norm, eps=self.norm_eps) if hidden.shape[-1] == self.num_streams * self.hidden_size else hidden
         return self.head_logits(normed)
+
+    @torch.inference_mode()
+    def logits_into(self, hidden: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        """Project `hidden` directly into pre-allocated `out` (`VerifyGraphs._sparse_body`, zero copy)."""
+        normed = self.wide_residual_readout.read_normed(hidden, self.norm, eps=self.norm_eps) if hidden.shape[-1] == self.num_streams * self.hidden_size else hidden
+        return self.head_logits(normed, out=out)
 
 
 def _quantize_output_mxfp8(weight: torch.Tensor, device: torch.device) -> Mxfp8Linear:

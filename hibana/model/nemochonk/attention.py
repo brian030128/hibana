@@ -38,10 +38,23 @@ class NemoChonkIndexer(nn.Module):
         q_in = layernorm(x, self.q_input_norm_weight, self.q_input_norm_bias, eps=self.eps)
         q_fp8, w_scaled = fused_q_quant_scale(self.wq_b(q_in).view(x.shape[0], self.n_heads, self.head_dim), kw[:, self.head_dim:], weights_scale=self.weights_scale)
         is_prefill = ctx.mode == "prefill"
+        # Sequence-grouped verify streaming wins once >=4 sequences saturate SMs; smaller batches keep warp parallelism.
+        verify_steps = (
+            ctx.verify_steps
+            if (
+                ctx.mode == "verify"
+                and ctx.verify_rows_seq is None
+                and 2 <= ctx.verify_steps <= 8
+                and x.shape[0] >= 4 * ctx.verify_steps
+                and x.shape[0] % ctx.verify_steps == 0
+            )
+            else 1
+        )
         return select_topk(
             q_fp8, w_scaled, page_aux, side.kv_indices, side.kv_indptr, side.row_seq, ctx.positions,
             topk=self.topk, max_len=side.max_len, output="local" if is_prefill else "pages",
             scores_scratch=None if is_prefill else side.scores_scratch, out=None if is_prefill else side.topk_out,
+            verify_steps=verify_steps,
         )
 
 

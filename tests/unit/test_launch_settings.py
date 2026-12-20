@@ -550,7 +550,7 @@ def test_nemochonk_profiles_and_lm_head_resolution(env):
     tp_prof = resolve(env, "nemochonk", "throughput")
     assert tp_prof.spec == 6 and tp_prof.get("HIBANA_MAX_BATCH") == "16"
     assert tp_prof.get("HIBANA_W3_DECODE") == "1"
-    assert tp_prof.get("HIBANA_SPEC_DEPTHS") == "2:5,4:4,8:4,16:3"
+    assert tp_prof.get("HIBANA_SPEC_DEPTHS") == "2:5,4:4,8:3,16:3"
     assert tp_prof.get("HIBANA_SPEC_STEP_COST") == "0.10"
     assert tp_prof.get("HIBANA_NEMOCHONK_LM_HEAD") == "w3"
     assert tp_prof.get("HIBANA_NEMOCHONK_TRUNK") == "fp8"
@@ -559,4 +559,4 @@ def test_nemochonk_profiles_and_lm_head_resolution(env):
 
     # Clamping HIBANA_MAX_BATCH / HIBANA_SPEC updates HIBANA_SPEC_DEPTHS cleanly.
     capped = resolve(env, "nemochonk", "throughput", overrides={"HIBANA_MAX_BATCH": "8", "HIBANA_SPEC": "4"})
-    assert capped.get("HIBANA_SPEC_DEPTHS") == "2:4,4:4,8:4"
+    assert capped.get("HIBANA_SPEC_DEPTHS") == "2:4,4:4,8:3"
