@@ -70,9 +70,14 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
     chat_format = getattr(tmpl, "chat_format", "qwen")  # how the target frames a turn (`Target.chat_format`)
     efforts = getattr(tmpl, "efforts", None)  # the template's own effort levels (`Target.template_efforts`)
 
+    chat_tok = tok
+    if chat_format == "muse":
+        from hibana.api.parsers.muse import MARKERS
+        chat_tok = tok.with_markers(MARKERS)
+
     def chat_detok(stop) -> Detokenizer:
-        """A chat reply's detokenizer: Inkling and Muse frame a turn with special tokens the parser reads as text."""
-        return Detokenizer(tok, stop, skip_special=chat_format not in ("inkling", "muse"))
+        """A chat reply's detokenizer: Inkling and Muse frame a turn with special tokens, which their parsers read."""
+        return Detokenizer(chat_tok, stop, skip_special=chat_format not in ("inkling", "muse"))
 
     def _schema_setting(kwargs: dict, body: dict) -> None:
         """mistral_common writes a JSON response_format into the prompt's [MODEL_SETTINGS], json_object as this schema."""
