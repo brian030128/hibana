@@ -205,7 +205,7 @@ def test_small_calls_with_3bit_experts(block1, m, mode):
         ref_ids, ref_w, ref_lat = route_topk(fused, b3.bias, b3.topk, b3.latent, s, steps, repeat=False)
         assert torch.equal(ids, ref_ids) and torch.equal(wts, ref_w) and torch.equal(lat, ref_lat)
         big = copy.copy(b3)
-        big.SMALL_ROWS = 0
+        big.small_rows = 0
         small, wide = b3(x, ctx), big(x, ctx)
         # the shared expert and fc2 round differently on the two paths: the NVFP4 block's small and wide calls differ
         # by 0.9-1.0% too (block 1, M 1-16), and its small path is the closer to the FP32 reference

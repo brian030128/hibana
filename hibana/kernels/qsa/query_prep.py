@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 
 import torch
+from hibana.hardware.gb10 import CAPABILITIES
 from .compression import cuda_flags
 
 
@@ -14,8 +15,8 @@ def load_query_prep(build_directory=None):
     build = Path(build_directory).resolve() if build_directory is not None else None
     if build is not None:
         build.mkdir(parents=True, exist_ok=True)
-    if torch.cuda.get_device_capability() != (12,1):
-        raise RuntimeError('QSA query prep is compiled only for SM121')
+    if torch.cuda.get_device_capability() not in CAPABILITIES:
+        raise RuntimeError('QSA query prep requires a supported GPU (SM121 or SM110)')
     module = tvm_ffi.cpp.load('qsa_query_fp32_rope',
         sources=str(Path(__file__).parent/'csrc/query_prep.cu'),
         extra_cuda_cflags=cuda_flags(),build_directory=str(build) if build is not None else None)

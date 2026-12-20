@@ -39,6 +39,7 @@ def test_a_child_builds_each_needed_extension_without_loading_it_in_the_server(t
 def test_children_run_in_their_own_session(monkeypatch):
     """A Ctrl-C or stop of the server's process group must not kill a build mid-way (torch's lock file would stay)."""
     calls = []
+    monkeypatch.setenv("TORCH_CUDA_ARCH_LIST", "11.0a")
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append((cmd, kw)))
     from hibana.kernels import w3
     monkeypatch.setattr(builds, "needed", lambda *a, **k: [w3._module])
@@ -46,7 +47,19 @@ def test_children_run_in_their_own_session(monkeypatch):
     builds.wait()
     (cmd, kw), = calls
     assert cmd[0] == sys.executable and cmd[-2:] == ["hibana.kernels.w3", "_module"] and kw["start_new_session"]
-    assert kw["env"]["HIBANA_CUDA_ARCH"] == "12.0"  # the server's arch, whatever the child's environment says
+    assert kw["env"]["HIBANA_CUDA_ARCH"] == "12.0" and "TORCH_CUDA_ARCH_LIST" not in kw["env"]
+
+
+def test_build_tag_handles_unset_and_empty_arch_list(monkeypatch):
+    from hibana.hardware import gb10
+    monkeypatch.setattr(gb10, "build_arch", lambda: "11.0a")
+    for initial in (None, ""):
+        monkeypatch.delenv("TORCH_CUDA_ARCH_LIST", raising=False)
+        if initial is not None:
+            monkeypatch.setenv("TORCH_CUDA_ARCH_LIST", initial)
+        assert gb10.build_tag() == "sm110a" and os.environ["TORCH_CUDA_ARCH_LIST"] == "11.0a"
+    monkeypatch.setenv("TORCH_CUDA_ARCH_LIST", "12.1a")
+    assert gb10.build_tag() == "sm121a"
 
 
 @pytest.mark.parametrize("arch, built", [("12.1a", 3), ("11.0a", 1)])

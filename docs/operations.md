@@ -25,10 +25,12 @@ A Jetson AGX Thor (JetPack 7, SM 11.0) serves on one device; tensor and data par
 ConnectX ports. Its Blackwell GPU has 20 SMs to GB10's 48 and the SM100 family's tensor cores, not SM120's, so the
 kernels built for GB10's alone take their general paths there:
 
-- the NVFP4 GEMMs and MoE take FlashInfer's own dispatch and CUTLASS MoE (GB10: tuned CUTLASS tactics, FlashInfer's
-  b12x MoE, and Hibana's small-call MoE kernels `nvfp4_moe` and `nemotron_moe`, which use SM120's block-scaled MMA);
-- GDN prefill, the 27B's 16-row verify GEMM and MLP fusion, Flash-Next's split-K inject GEMV and the sparse-attention
-  fast paths take their Triton or cuBLAS paths.
+- the NVFP4 prefill GEMMs and FP8 prefill projections use Thor's own tuned SM100 CUTLASS tactics and cuBLASLt
+  algorithms, and the QSA sparse-attention prefill kernels compile for `sm_110`;
+- routed NVFP4 MoE takes FlashInfer's CUTLASS MoE (GB10: FlashInfer's b12x MoE and Hibana's small-call MoE kernels
+  `nvfp4_moe` and `nemotron_moe`, which use SM120's block-scaled MMA);
+- GDN prefill, the 27B's 16-row verify GEMM and MLP fusion, and Flash-Next's split-K inject GEMV take their Triton or
+  cuBLAS paths.
 
 The CUDA extensions build for `11.0a` (`HIBANA_CUDA_ARCH`'s default follows the GPU). Run the board at full power
 (`sudo nvpmodel -m 0`, then `sudo jetson_clocks`) before measuring.

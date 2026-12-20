@@ -46,7 +46,11 @@ def check_host(floor_kib: int | None = None) -> dict[str, str]:
     if len(rows) != 1:
         raise PreflightError("exactly one NVIDIA GPU is required")
     name, cc, driver = (x.strip() for x in rows[0].split(","))
-    if (name, tuple(map(int, cc.split(".")))) not in GPUS:
+    try:
+        cap = tuple(map(int, cc.split(".")))
+    except ValueError:
+        cap = ()
+    if (name, cap) not in GPUS:
         raise PreflightError(f"GPU must be {supported()} (found {name} {cc})")
     if int(driver.split(".")[0]) < 580:
         raise PreflightError("NVIDIA driver must be 580 or newer")

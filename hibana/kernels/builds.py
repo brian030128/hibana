@@ -9,7 +9,7 @@ takes 0.9 GiB, which the pool plan would count as gone beside the first-use allo
 a child in its own session finishes its build when the server is stopped, where a killed build leaves the lock behind.
 So a server (or a tool calling `target.load_model`) that exits before `wait` leaves its children to finish their builds
 in the background: the next start finds them built. A child compiles for the server's own HIBANA_CUDA_ARCH, which it
-is given whatever its environment says (the build directory is keyed by the sources alone).
+is given whatever its environment says (the build directory is keyed by the sources and arch).
 """
 from __future__ import annotations
 
@@ -66,7 +66,8 @@ def _build(loader, arch: str) -> None:
 def _child_env(arch: str) -> dict:
     """The server's environment with its own CUDA arch: the child's loader reads the arch from there."""
     env = dict(os.environ)
-    env.update(HIBANA_CUDA_ARCH=arch)
+    env.pop("TORCH_CUDA_ARCH_LIST", None)
+    env["HIBANA_CUDA_ARCH"] = arch
     return env
 
 

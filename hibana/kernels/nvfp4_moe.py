@@ -57,7 +57,7 @@ def supports(w13: torch.Tensor, w2: torch.Tensor, topk: int) -> Shape | None:
     """The shape of these experts (uint8 w13 [E, 2I, H/2], w2 [E, H, I/2]) if the kernel is built for it, else
     None (an unsupported tensor-parallel slice, another model, or a GPU without SM120's block-scaled MMA)."""
     from hibana.hardware.gb10 import sm120
-    if not sm120(w13.device.index):
+    if not w13.is_cuda or not sm120(w13.device.index):
         return None
     for s in SHAPES.values():
         if (w13.dtype == w2.dtype == torch.uint8 and tuple(w13.shape) == (s.experts, 2 * s.inter, s.hidden // 2)

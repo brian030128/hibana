@@ -371,7 +371,7 @@ def test_profile_depths_stay_within_a_lower_batch_limit(env):
 
 @pytest.mark.parametrize("gpu, ok", [("NVIDIA GB10, 12.1", True), ("NVIDIA Thor, 11.0", True),
                                      ("NVIDIA GB10, 12.0", False), ("NVIDIA RTX PRO 6000, 12.0", False),
-                                     ("NVIDIA B200, 10.0", False)])
+                                     ("NVIDIA B200, 10.0", False), ("NVIDIA Thor, [N/A]", False)])
 def test_preflight_accepts_a_gb10_or_a_thor_alone(monkeypatch, gpu, ok):
     import platform
     import shutil

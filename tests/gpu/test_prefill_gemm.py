@@ -20,15 +20,15 @@ def projection(request):
     yield request.param, linear
 
 
-@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
-                    reason="the tactics index the SM120 CUTLASS module: GB10 only")
 @pytest.mark.parametrize('rows', [512, 1024, 1536, 2048, 3000, 4096])
 @torch.inference_mode()
 def test_prefill_tactics_match_the_default_dispatch(projection, rows, monkeypatch):
     from hibana.kernels import ops, prefill_gemm
     name, linear = projection
+    major = torch.cuda.get_device_capability(linear.weight.device)[0]
+    rule = prefill_gemm.TACTICS.get(major, {}).get((linear.out_features, linear.in_features))
     tuned = prefill_gemm.tactic(rows, linear.out_features, linear.in_features, linear.weight.device)
-    assert (tuned is not None) == (rows >= {'gate_up': 1024, 'down': 1536}[name])
+    assert (tuned is not None) == (rule is not None and rows >= rule[0])
     for seed, amplitude in [(41, 1.), (42, .01), (43, 4.)]:
         torch.manual_seed(seed)
         x = torch.randn(rows, linear.in_features, device='cuda', dtype=torch.bfloat16) * amplitude
@@ -85,15 +85,16 @@ def test_fp8_algorithms_match_scaled_mm(names, rows, monkeypatch):
     assert torch.equal(out.view(torch.int16), reference.view(torch.int16))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
-                    reason="the cuBLASLt algorithms were chosen on GB10: GB10 only")
 @pytest.mark.parametrize('shape', [(10240, 320), (320, 10240), (10240, 2560), (6144, 2560), (2560, 6144), (13312, 2560),
-                                   (2560, 640)])
+                                   (2560, 640), (18560, 4096), (4096, 4096)])
 @torch.inference_mode()
 def test_fp8_algorithms_with_dynamic_scales(shape):
-    """Flash-Next's trunk shapes, with a per-call activation scale as TrunkLinear passes it."""
+    """Flash-Next and Nemotron trunk shapes, with a per-call activation scale as TrunkLinear passes it."""
     from hibana.kernels import prefill_gemm
     n, k = shape
+    major = torch.cuda.get_device_capability()[0]
+    if (n, k) not in prefill_gemm.FP8_ALGOS.get(major, {}):
+        pytest.skip(f"no tuned FP8 algorithm for {(n, k)} on SM{major}x")
     torch.manual_seed(n + k)
     weight = (torch.randn(n, k, device='cuda') * 0.05).to(torch.float8_e4m3fn)
     x_q = (torch.randn(2048, k, device='cuda') * 3).to(torch.float8_e4m3fn)
