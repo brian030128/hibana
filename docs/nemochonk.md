@@ -7,7 +7,8 @@ port `30009` (`nemochonk-95b` is an alias; service `hibana-nemochonk`). The chec
 [hibana/launch/settings.py](../hibana/launch/settings.py).
 
 ```bash
-hibana serve nemochonk
+hibana fetch nemochonk --w3-only   # optional: pre-download & import the calibrated 3-bit copy
+hibana serve nemochonk             # auto-downloads model + 3-bit copy on first launch
 hibana serve nemochonk --exact
 hibana chat nemochonk
 ```
@@ -89,11 +90,16 @@ in `fast` and `throughput`, `HIBANA_SPEC=3` in `exact`) and, in every profile, a
 rows in FP32; `HIBANA_DRAFT_HEAD=w3` with top-8 rescore is supported in all profiles). In `exact`, GDP decode and
 verification use lossless 12-bit weight copies (`HIBANA_NEMOCHONK_TRUNK=nf12`, covering up to `nf12.MAX_ROWS=48` rows
 via `kernels/nf12.py` while keeping BF16 copies for prefill and larger batches; `HIBANA_NEMOCHONK_TRUNK=bf16` is also supported).
-In `fast` and `throughput`, `HIBANA_NEMOCHONK_TRUNK=fp8` runs MXFP8 prefill while `HIBANA_W3_DECODE=1` serves
+In `fast` and `throughput`, `HIBANA_NEMOCHONK_TRUNK=fp8` runs MXFP8 prefill while `HIBANA_W3_DECODE=1` requires and serves
 calibrated 3-bit (`W3-GPTQ`) copies for `<=64`-row decode/verify (auto-fetched and imported on first serve from
 `shadowpa0327/NemoChonk-Nano-95B-A7B-W3-GPTQ`, ~36 GiB packed: all 40 mixers, all 28 routed MoE layers / 14,336 experts
 with per-expert `lloyd`/`zero8` LUTs, and the LM head when `HIBANA_NEMOCHONK_LM_HEAD=w3`, with `HIBANA_NEMOCHONK_LM_HEAD=fp8`
-keeping the MXFP8 LM head and latent MoE projections always kept on trunk precision). Expert sharing (`HIBANA_MOE_KEEP=6`,
+keeping the MXFP8 LM head and latent MoE projections always kept on trunk precision). First-run import needs ~36 GB of
+temporary free disk beside the download while packing (cleaned up once packed); you can trigger the download ahead of
+time with `hibana fetch nemochonk` (or `hibana fetch nemochonk --w3-only`, or
+`python -m hibana.weights.w3_checkpoint fetch --target nemochonk`) and confirm `3-bit copies: on (...)` in the startup
+summary. Without the calibrated 3-bit checkpoint, `fast` and `throughput` refuse to start unless `--exact` or
+`HIBANA_W3_DECODE=0` (FP8 trunk + MXFP4 experts) is set explicitly. Expert sharing (`HIBANA_MOE_KEEP=6`,
 `HIBANA_MOE_BUDGET=24:128`) caps each decode/verify forward at `min(128, 24 x requests)` distinct experts across the 512
 routed experts while keeping at least 6 guaranteed experts per token whenever the cap permits.
 `RaggedVerifyGraphs` (`HIBANA_SPEC_POLICY=budget`) is not supported.

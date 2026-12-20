@@ -79,8 +79,8 @@ TARGET_SETTINGS = {
               "w3_missing": "the FP8 trunk and the checkpoint's NVFP4 experts"},
     "nemochonk": {"HIBANA_SERVICE": "hibana-nemochonk", "HIBANA_PORT": "30009", "HIBANA_PROPOSER": "mtp",
                   "HIBANA_VERIFY_STATE": "reconstruct", "recurrence": "gdp",
-                  "w3_calibrated_only": True,
-                  "w3_missing": "FP8 trunk and MXFP4 experts instead of calibrated 3-bit decode copies",
+                  "w3_calibrated_only": True, "w3_required": True,
+                  "w3_fallback": "HIBANA_W3_DECODE=0 to serve the FP8 trunk and MXFP4 experts instead",
                   "fp8_kv_only": True},
 }
 # The recurrent-state formats each recurrence stores (HIBANA_SSM_STATE, cache/ssm_format.py): the per-window integer

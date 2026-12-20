@@ -264,15 +264,18 @@ def fetch(target, root: str | Path, log=print, switch: bool = False) -> Path:
 
 if __name__ == "__main__":
     import argparse
+    from hibana.launch.settings import resolve
     from hibana.target import TARGETS
     ap = argparse.ArgumentParser(prog="python3 -m hibana.weights.w3_checkpoint")
     sub = ap.add_subparsers(dest="command", required=True)
     f = sub.add_parser("fetch", help="download the target's published calibrated copies")
     f.add_argument("--target", choices=sorted(TARGETS), required=True)
-    f.add_argument("--root", type=Path, required=True)
+    f.add_argument("--root", type=Path, default=None, help="default: $HIBANA_RESULTS/w3-checkpoints")
     f.add_argument("--switch", action="store_true", help="also replace a link to a local calibration with the published copies")
     args = ap.parse_args()
+    root = args.root if args.root is not None else resolve(args.target).w3_root
+    root.mkdir(parents=True, exist_ok=True)
     try:
-        print(fetch(TARGETS[args.target], args.root, log=lambda message: print(message, file=sys.stderr), switch=args.switch))
+        print(fetch(TARGETS[args.target], root, log=lambda message: print(message, file=sys.stderr), switch=args.switch))
     except LookupError as error:
         raise SystemExit(str(error))

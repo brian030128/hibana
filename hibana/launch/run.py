@@ -104,6 +104,35 @@ def serve(args) -> int:
     return run_engine(parser.parse_args(s.engine_args()), parser)
 
 
+def fetch(args) -> int:
+    """Download the pinned model snapshots and/or calibrated 3-bit copy without starting a server."""
+    if not args.target and not (os.environ.get("HIBANA_TARGET") or read_config_file(config_file()).get("HIBANA_TARGET")):
+        sys.exit("hibana fetch: name a model: 27b, flashnext, nemotron, bolt, inkling, qwen4 or nemochonk (or set HIBANA_TARGET)")
+    overrides = {"HIBANA_W3_DECODE": "1"} if args.w3_only else {}
+    try:
+        s = resolve(getattr(args, "target", None), getattr(args, "profile", None), overrides)
+    except ValueError as exc:
+        sys.exit(f"hibana fetch: {exc}")
+    if args.w3_only:
+        from hibana.target import get as get_target
+        if not get_target(s.target).w3_repo:
+            sys.exit(f"hibana fetch: {s.target} has no published 3-bit checkpoint (docs/w3-calibration.md)")
+    try:
+        if not args.w3_only:
+            preflight.ensure_snapshots(s)
+        w3 = preflight.ensure_w3(s)
+    except preflight.PreflightError as exc:
+        sys.exit(f"hibana fetch: {exc}")
+    if args.w3_only and w3 is None:
+        sys.exit(f"hibana fetch: could not fetch 3-bit checkpoint for {s.target}")
+    if not args.w3_only:
+        print(f"{s.target}: model snapshots ready in {s.model_cache}")
+    print(f"{s.target}: 3-bit copies {'on (' + str(w3) + ')' if w3 else 'off'}")
+    for w in s.warnings:
+        print(f"  WARNING: {w}")
+    return 0
+
+
 def stop(args) -> int:
     targets = [args.target] if args.target else list(SERVED)
     stopped = False

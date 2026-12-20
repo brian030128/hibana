@@ -313,3 +313,57 @@ def test_serve_passes_target_load_peak_to_check_host(home, monkeypatch):
     expected_peak = preflight.load_peak_kib("nemochonk")
     assert expected_peak == 74 * 2**20
     assert [peak for _, peak in seen] == [expected_peak, expected_peak, preflight.LOAD_PEAK_KIB]
+
+
+def test_fetch_pre_downloads_snapshots_and_3bit_copy(home, monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(preflight, "ensure_snapshots", lambda s, log=print, fetch=True: calls.append(("snap", s.target, fetch)) or [])
+    monkeypatch.setattr(
+        preflight,
+        "ensure_w3",
+        lambda s, log=print, fetch=True: (
+            calls.append(("w3", s.target, s.get("HIBANA_W3_DECODE"), fetch))
+            or (home / "w3" if s.get("HIBANA_W3_DECODE") == "1" else None)
+        ),
+    )
+    assert cli.main(["fetch", "nemochonk"]) == 0
+    out = capsys.readouterr().out
+    assert "model snapshots ready" in out and "3-bit copies on" in out
+    assert calls == [("snap", "nemochonk", True), ("w3", "nemochonk", "1", True)]
+
+    calls.clear()
+    assert cli.main(["fetch", "nemochonk", "--w3-only"]) == 0
+    out = capsys.readouterr().out
+    assert "model snapshots" not in out and "3-bit copies on" in out
+    assert calls == [("w3", "nemochonk", "1", True)]
+
+    calls.clear()
+    assert cli.main(["fetch", "nemochonk", "--exact"]) == 0
+    out = capsys.readouterr().out
+    assert "model snapshots ready" in out and "3-bit copies off" in out
+    assert calls == [("snap", "nemochonk", True), ("w3", "nemochonk", "0", True)]
+
+    with pytest.raises(SystemExit, match="no published 3-bit checkpoint"):
+        cli.main(["fetch", "bolt", "--w3-only"])
+
+
+def test_engine_and_serve_fail_with_download_hint_when_nemochonk_3bit_missing(tmp_path, monkeypatch):
+    for key in [k for k in os.environ if k.startswith("HIBANA_")]:
+        monkeypatch.delenv(key)
+    monkeypatch.setenv("HIBANA_CONFIG_FILE", str(tmp_path / "none.env"))
+    monkeypatch.setenv("HIBANA_RESULTS", str(tmp_path / "results"))
+    monkeypatch.setenv("HIBANA_HF_CACHE", str(tmp_path / "hf"))
+    args = cli.engine_parser().parse_args(["--target", "nemochonk"])
+    with pytest.raises(preflight.PreflightError) as exc:
+        cli.resolved_engine_env(args)
+    assert "hibana fetch nemochonk --w3-only" in str(exc.value)
+    assert "HIBANA_W3_DECODE=0" in str(exc.value)
+
+    monkeypatch.setattr(ctl, "server_info", lambda port: None)
+    monkeypatch.setattr(preflight, "check_host", lambda floor_kib=None, peak_kib=None: {"gpu": "GB10", "memory": "128 GiB"})
+    monkeypatch.setattr(preflight, "ensure_snapshots", lambda s, log=print, fetch=True: [])
+    from hibana.launch import lxcfs
+    monkeypatch.setattr(lxcfs, "reexec_if_needed", lambda: None)
+    with pytest.raises(SystemExit) as sysexc:
+        cli.main(["serve", "nemochonk", "--no-fetch"])
+    assert "hibana fetch nemochonk --w3-only" in str(sysexc.value)

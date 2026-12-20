@@ -109,7 +109,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         return messages, None
     grammar_builder = [grammars]  # made from the tokenizer on the first constrained request
 
-    def _constraint(spec: tuple[str, object], tools: list | None, in_reasoning: bool):
+    def _constraint(spec: tuple[str, object], tools: list | None, in_reasoning: bool, thinking: bool = True):
         """The request's Constraint (engine/grammar.py); compiling runs off the event loop."""
         if chat_format == "inkling":
             raise InvalidRequest("constrained output (response_format, a required or named tool_choice) "
@@ -123,7 +123,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                           g.json_object(armed) if kind == "json_object" else g.json_schema(arg, armed))
         except ValueError as exc:
             raise InvalidRequest(str(exc))
-        if chat_format == "mistral" and armed and g.think_start is not None:  # the model opens [THINK] itself
+        if chat_format == "mistral" and thinking and armed and g.think_start is not None:  # the model opens [THINK] itself
             constraint = dataclasses.replace(constraint, armed=False, think_start=g.think_start)
         constrained_stats[kind] += 1
         return constraint
@@ -464,7 +464,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         params = _sampling_from(body, max_default=max(1, limit - len(ids)))
         params.message_boundary = boundary
         if spec is not None:
-            params.constraint = await asyncio.to_thread(_constraint, spec, tools, in_reasoning)
+            params.constraint = await asyncio.to_thread(_constraint, spec, tools, in_reasoning, thinking)
         stop = _stops(body)
         n = body.get("n", 1)
         if type(n) is not int or not 1 <= n <= MAX_CHOICES:
@@ -593,6 +593,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         req = messages_api.parse_request(body, images=vision is not None)
         req.messages, req.stopped = _guard(req.messages, body)
         kwargs, thinking = _template_kwargs(body, default_effort, req.thinking, efforts)
+        req.thinking = thinking
         tools = None if choice == "none" else req.tools
         try:
             ids, in_reasoning, at, prompt_media = await _chat_prompt(
@@ -638,7 +639,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         if forced is not None:
             if not tools:
                 raise InvalidRequest("a tool_choice that requires a call needs tools")
-            params.constraint = await asyncio.to_thread(_constraint, forced, tools, in_reasoning)
+            params.constraint = await asyncio.to_thread(_constraint, forced, tools, in_reasoning, bool(req.thinking))
         stop = _stops({"stop": body.get("stop_sequences")})
         ticket = await _submit(ids, params, prompt_media)
         mid = messages_api.new_id("msg")

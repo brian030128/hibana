@@ -224,3 +224,17 @@ def test_a_portable_import_stages_apart_from_other_fetches(tmp_path, monkeypatch
     assert staged == [tmp_path / f"{dest.name}.packed-{os.getpid()}"] and not staged[0].exists()
     assert not any(directory.exists() for directory in stale) and running.is_dir()
     assert (tmp_path / f"{dest.name}.partial").is_dir()  # the running import still reads the download
+
+
+def test_w3_checkpoint_cli_defaults_root_to_results_w3_checkpoints(tmp_path):
+    """`python -m hibana.weights.w3_checkpoint fetch --target nemochonk` defaults `--root` to `$HIBANA_RESULTS/w3-checkpoints`."""
+    import subprocess
+    from pathlib import Path
+    root = tmp_path / "results" / "w3-checkpoints"
+    dest = root / w3_checkpoint.fetched_name(NEMOCHONK, NEMOCHONK.w3_revision)
+    publish(dest, NEMOCHONK)
+    (root / "nemochonk-current").symlink_to(dest.name)
+    env = {**os.environ, "HIBANA_RESULTS": str(tmp_path / "results"), "HIBANA_CONFIG_FILE": str(tmp_path / "none.env")}
+    r = subprocess.run([sys.executable, "-m", "hibana.weights.w3_checkpoint", "fetch", "--target", "nemochonk"],
+                       env=env, capture_output=True, text=True, check=True)
+    assert Path(r.stdout.strip()).resolve() == dest.resolve()

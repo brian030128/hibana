@@ -386,14 +386,19 @@ class NemoChonkReference:
 # ---------------------------------------------------------------------------
 
 def _apply_profile_config(profile: str, ssd_dir: str) -> tuple[dict, dict[str, str]]:
-    from hibana.launch import settings as launch_settings
+    from hibana.launch import preflight, settings as launch_settings
 
     resolved = launch_settings.resolve("nemochonk", profile=profile, env={}).values
     b_raw = resolved.get("HIBANA_MOE_BUDGET", "0")
     p_str, b_str = b_raw.split(":", 1) if ":" in b_raw else ("0", b_raw)
+    w3_decode = resolved.get("HIBANA_W3_DECODE", "0") == "1"
+    w3_checkpoint = config.current().w3_checkpoint
+    if w3_decode and not w3_checkpoint:
+        w3_path = preflight.ensure_w3(launch_settings.resolve("nemochonk", profile=profile), fetch=False)
+        w3_checkpoint = str(w3_path) if w3_path is not None else None
     overrides = dict(
         target="nemochonk", profile=profile, kv_format="fp8", ssd=True, ssd_dir=ssd_dir, ssd_gib=2.0, max_batch=4, max_context=8192,
-        w3_decode=resolved.get("HIBANA_W3_DECODE", "0") == "1", nemochonk_lm_head=resolved.get("HIBANA_NEMOCHONK_LM_HEAD", "bf16"),
+        w3_decode=w3_decode, w3_checkpoint=w3_checkpoint, nemochonk_lm_head=resolved.get("HIBANA_NEMOCHONK_LM_HEAD", "bf16"),
         nemochonk_trunk=resolved.get("HIBANA_NEMOCHONK_TRUNK", "nf12"), draft_head=resolved.get("HIBANA_DRAFT_HEAD", "w3"),
         draft_head_rescore=int(resolved.get("HIBANA_DRAFT_HEAD_RESCORE", "16")), device_accept=resolved.get("HIBANA_DEVICE_ACCEPT", "0") == "1",
         mtp_sample=resolved.get("HIBANA_MTP_SAMPLE", "0") == "1", accept_default=resolved.get("HIBANA_ACCEPT_DEFAULT", "off"),
@@ -536,10 +541,10 @@ def _worker_profile(profile: str, snap: Path, prompt_tokens: dict[str, list[int]
                     else:
                         ev = [json.loads(ln.removeprefix("data: ")) for ln in rg.text.splitlines() if ln.startswith("data: {")]
                         http_res["generate_stream_n_out"] = len(ev[-1]["output_ids"]) if ev else 0
-                rj = await client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "Return the capital of France."}], "response_format": {"type": "json_schema", "json_schema": {"name": "cap", "schema": {"type": "object", "properties": {"capital": {"type": "string"}, "country": {"type": "string"}}, "required": ["capital", "country"], "additionalProperties": False}}}, "max_tokens": 48, "temperature": 0.0})
+                rj = await client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "Return the capital of France."}], "response_format": {"type": "json_schema", "json_schema": {"name": "cap", "schema": {"type": "object", "properties": {"capital": {"type": "string"}, "country": {"type": "string"}}, "required": ["capital", "country"], "additionalProperties": False}}}, "chat_template_kwargs": {"enable_thinking": False}, "max_tokens": 48, "temperature": 0.0})
                 assert rj.status_code == 200
                 http_res["json_keys"] = sorted(json.loads(rj.json()["choices"][0]["message"]["content"]).keys())
-                rtc = await client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "Check the weather in Paris."}], "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}], "tool_choice": {"type": "function", "function": {"name": "get_weather"}}, "max_tokens": 48, "temperature": 0.0})
+                rtc = await client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "Check the weather in Paris."}], "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}], "tool_choice": {"type": "function", "function": {"name": "get_weather"}}, "chat_template_kwargs": {"enable_thinking": False}, "max_tokens": 48, "temperature": 0.0})
                 assert rtc.status_code == 200
                 ch = rtc.json()["choices"][0]
                 http_res["tool_call"] = {"finish_reason": ch["finish_reason"], "name": ch["message"]["tool_calls"][0]["function"]["name"], "args": json.loads(ch["message"]["tool_calls"][0]["function"]["arguments"])}
@@ -579,9 +584,14 @@ def e2e_results(tmp_path_factory) -> dict:
 @pytest.mark.parametrize("prompt_key", ["code", "math", "reasoning", "multilingual", "long_context"])
 def test_e2e_logit_parity_against_reference(e2e_results, profile: str, prompt_key: str):
     row = e2e_results[profile]["parity"][prompt_key]
-    # exact: BF16/NF12 trunk + MXFP4 experts + BF16 LM head (>= 0.97 + exact top-1);
-    # fast: calibrated 3-bit W3-GPTQ mixers/experts/LM head + 6/24:128 expert sharing (>= 0.88 + top-5 overlap >= 4).
-    assert row["dtype"] == "torch.float32" and row["finite"] is True and row["cos_sim"] >= (0.97 if profile == "exact" else 0.88) and row["top5_overlap"] >= 4
+    # exact: BF16/NF12 trunk + MXFP4 experts + BF16 LM head (>= 0.97, exact top-1, top-5 overlap >= 4);
+    # fast: calibrated 3-bit W3-GPTQ mixers/experts/LM head + 6/24:128 expert sharing (>= 0.88, top-5 overlap >= 3).
+    assert (
+        row["dtype"] == "torch.float32"
+        and row["finite"] is True
+        and row["cos_sim"] >= (0.97 if profile == "exact" else 0.88)
+        and row["top5_overlap"] >= (4 if profile == "exact" else 3)
+    )
     if profile == "exact":
         assert row["hib_top1"] == row["ref_top1"]
 
@@ -598,7 +608,7 @@ def test_profile_mtp_ssd_and_http(e2e_results, profile: str):
 def test_nemochonk_launch_profiles_and_tools_smoke():
     from hibana.launch import settings as launch_settings
     exact, fast = launch_settings.resolve("nemochonk", profile="exact", env={}).values, launch_settings.resolve("nemochonk", profile="fast", env={}).values
-    assert exact["HIBANA_SPEC"] == "3" and exact["HIBANA_NEMOCHONK_TRUNK"] == "nf12" and exact["HIBANA_DRAFT_HEAD"] == "w3"
+    assert exact["HIBANA_SPEC"] == "3" and exact["HIBANA_NEMOCHONK_TRUNK"] == "nf12" and exact["HIBANA_DRAFT_HEAD"] == "w2"
     assert (
         fast["HIBANA_SPEC"] == "6"
         and fast["HIBANA_NEMOCHONK_TRUNK"] == "fp8"

@@ -439,6 +439,16 @@ def test_xgrammar_and_server_mistral_chat(synth_dir, stream):
                                                                    "tool_choice": "required" if stream else "auto"})
             served = engine.submit.call_args[0][1].constraint
             assert (served.armed, served.think_start) == (False, 34) if stream else served is None  # the model may write [THINK] first
+            if stream:
+                q_off = asyncio.Queue()
+                q_off.put_nowait(([tok.eos_token_id], True, "stop"))
+                engine.submit.return_value = SimpleNamespace(queue=q_off, req=SimpleNamespace(prefix_len=0))
+                r_off = await client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "Weather?"}],
+                                                                        "response_format": {"type": "json_object"},
+                                                                        "chat_template_kwargs": {"enable_thinking": False}, "stream": False})
+                assert r_off.status_code == 200
+                served_off = engine.submit.call_args[0][1].constraint
+                assert (served_off.armed, served_off.think_start) == (True, None)
             for fmt, written in (({"type": "json_schema", "json_schema": {"name": "w", "schema": {"type": "object", "required": ["b", "a"]}}},
                                   '{"type": "object", "required": ["b", "a"]}'),
                                  ({"type": "json_object"}, '{"anyOf": [{"type": "object"}, {"type": "array"}]}')):

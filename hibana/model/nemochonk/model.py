@@ -559,12 +559,28 @@ def _load_vision_tensor(vision: PixtralVision, name: str, tensor: torch.Tensor, 
 
 def load_nemochonk(snap: Path | str, target: Target = NEMOCHONK, device: torch.device | str = "cuda", **kwargs) -> NemoChonk:
     """Load NemoChonk from a Mistral consolidated checkpoint directory, streaming one shard at a time."""
+    cfg = current()
+    use_w3 = bool(cfg.w3_decode)
+    w3_calibrated = None
+    if use_w3:
+        hint = (
+            "Download it with `hibana fetch nemochonk --w3-only` "
+            "(or `python -m hibana.weights.w3_checkpoint fetch --target nemochonk`), "
+            "set HIBANA_W3_CHECKPOINT, serve `--exact`, or set `HIBANA_W3_DECODE=0`."
+        )
+        if not cfg.w3_checkpoint:
+            raise ValueError(f"NemoChonk's 3-bit copies are calibrated only: HIBANA_W3_DECODE=1 needs HIBANA_W3_CHECKPOINT. {hint}")
+        if not (Path(cfg.w3_checkpoint) / "manifest.json").is_file():
+            raise FileNotFoundError(f"NemoChonk 3-bit checkpoint missing manifest.json at {cfg.w3_checkpoint!r}. {hint}")
+        from hibana.weights.w3_checkpoint import CalibratedWeights
+        w3_calibrated = CalibratedWeights(cfg.w3_checkpoint, revision=target.model_revision)
+
     snap, dev = Path(snap), torch.device(device)
     params = check_config(target, snap)
     model = NemoChonk(target=target, device=dev).to(dev)
     weights = MistralWeights(snap)
     all_names = weights.names()
-    has_vision = bool(current().vision) and any(n.startswith("vision_encoder.") for n in all_names)
+    has_vision = bool(cfg.vision) and any(n.startswith("vision_encoder.") for n in all_names)
 
     if has_vision:
         vc = params.get("vision_encoder") or {}
@@ -576,13 +592,8 @@ def load_nemochonk(snap: Path | str, target: Target = NEMOCHONK, device: torch.d
             rope_theta=float(vc.get("rope_theta", 10000.0)), eps=target.rms_norm_eps,
         ).to(dev)
 
-    cfg = current()
-    use_w3 = bool(cfg.w3_decode and cfg.w3_checkpoint)
-    w3_calibrated = None
     w3_expert_blocks: set[int] = set()
     if use_w3:
-        from hibana.weights.w3_checkpoint import CalibratedWeights
-        w3_calibrated = CalibratedWeights(cfg.w3_checkpoint, revision=target.model_revision)
         w3_expert_blocks = {
             i for i, blk in enumerate(model.layers)
             if blk.shortcut_moe is not None

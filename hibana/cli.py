@@ -7,6 +7,7 @@
     hibana serve inkling             # Inkling-2-Mini (26B-A3.4B, looped) on :30007, one Spark
     hibana serve qwen4               # Qwen4-35B-A3B on :30008, one Spark
     hibana serve nemochonk           # NemoChonk-Nano-95B on :30009, one Spark
+    hibana fetch nemochonk           # pre-download model snapshot and 3-bit copy (--w3-only for just 3-bit)
     hibana serve 27b --tp 2          # tensor-parallel on two DGX Sparks
     hibana serve bolt --dp 4         # a copy on each of four DGX Sparks behind one endpoint
     hibana chat                      # chat with whichever target is serving
@@ -206,6 +207,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--service", default=None, help=argparse.SUPPRESS)  # the systemd unit name (tools that serve their own arm)
     p.add_argument("--no-fetch", action="store_true", help=argparse.SUPPRESS)  # the detached child: the parent fetched
 
+    p = sub.add_parser("fetch", help="download a model's pinned checkpoint and calibrated 3-bit copy without serving")
+    add_target(p, "27b, flashnext, nemotron (Super), bolt (Nemotron Bolt), inkling (Inkling-2-Mini), qwen4 (Qwen4-35B-A3B) or nemochonk (NemoChonk-Nano-95B); default: HIBANA_TARGET")
+    fg = p.add_mutually_exclusive_group()
+    for name in PROFILE_NAMES:
+        fg.add_argument(f"--{name}", dest="profile", action="store_const", const=name, help=PROFILE_HELP[name])
+    fg.add_argument("--w3-only", action="store_true", help="only download/import the published calibrated 3-bit copy")
+
     sub.add_parser("stop", help="stop a detached server").add_argument("target", nargs="?", choices=TARGET_CHOICES, metavar="TARGET")
     sub.add_parser("status", help="what is serving, with which settings").add_argument("target", nargs="?", choices=TARGET_CHOICES, metavar="TARGET")
     sub.add_parser("cache", help="what is cached: the GPU prefix cache and the SSD tier").add_argument("target", nargs="?", choices=TARGET_CHOICES, metavar="TARGET")
@@ -286,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
         lxcfs.reexec_if_needed()
     if args.command == "serve":
         return run.serve(args)
+    if args.command == "fetch":
+        return run.fetch(args)
     if args.command == "engine":
         return run_engine(args, parser)
     if args.command == "stop":

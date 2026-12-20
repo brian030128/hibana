@@ -465,6 +465,23 @@ def test_flashnext_3bit_profiles_refuse_to_start_without_the_copies(env, profile
     assert preflight.ensure_w3(s, fetch=False) == current.resolve() and not s.warnings
 
 
+@pytest.mark.parametrize("profile", ["fast", "throughput"])
+def test_nemochonk_3bit_profiles_refuse_to_start_without_the_copies(env, profile):
+    """No calibrated 3-bit checkpoint: NemoChonk's 3-bit profiles stop at preflight and name the download & fallback."""
+    from hibana.launch import preflight
+    s = resolve(env, "nemochonk", profile)
+    with pytest.raises(preflight.PreflightError) as exc:
+        preflight.ensure_w3(s, fetch=False)
+    assert "hibana fetch nemochonk --w3-only" in str(exc.value) and "HIBANA_W3_DECODE=0" in str(exc.value)
+    s = resolve({**env, "HIBANA_W3_DECODE": "0"}, "nemochonk", profile)
+    assert preflight.ensure_w3(s, fetch=False) is None and s.engine_env(None)["HIBANA_W3_DECODE"] == "0"
+    current = s.w3_root / "nemochonk-current"
+    current.mkdir(parents=True)
+    (current / "manifest.json").write_text("{}")
+    s = resolve(env, "nemochonk", profile)
+    assert preflight.ensure_w3(s, fetch=False) == current.resolve() and not s.warnings
+
+
 def test_hidraft_gets_a_directory_with_the_ssd_tier_off(env):
     """HiDraft is on unless HIBANA_HIDRAFT=0, so a DFlash2 server gets this target's SSD directory for
     its page file with the SSD tier off too; an MTP server or HIBANA_HIDRAFT=0 gets none."""

@@ -140,7 +140,9 @@ def ensure_w3(s: Settings, log=print, fetch: bool = True) -> Path | None:
     if chosen != "auto":
         path = Path(chosen).expanduser().resolve()
         if not (path / "manifest.json").is_file():
-            raise PreflightError(f"HIBANA_W3_CHECKPOINT={chosen} needs a completed manifest.json")
+            from hibana.target import get as get_target
+            hint = f" (or download the published 3-bit copy with `hibana fetch {s.target} --w3-only`)" if get_target(s.target).w3_repo else ""
+            raise PreflightError(f"HIBANA_W3_CHECKPOINT={chosen} needs a completed manifest.json{hint}")
         return path
     current = s.w3_root / f"{s.target}-current"
     from hibana.target import get as get_target
@@ -156,9 +158,12 @@ def ensure_w3(s: Settings, log=print, fetch: bool = True) -> Path | None:
         return current.resolve()
     if TARGET_SETTINGS[s.target].get("w3_required"):
         fallback = TARGET_SETTINGS[s.target].get("w3_fallback")
-        raise PreflightError(f"{s.profile} serves {s.target}'s calibrated 3-bit copies and none is available: fetch them "
-                             f"(python -m hibana.weights.w3_checkpoint fetch --target {s.target} --root {s.w3_root}), set "
-                             "HIBANA_W3_CHECKPOINT, " + (f"serve --exact, or set {fallback}" if fallback else "or serve --exact"))
+        raise PreflightError(
+            f"{s.profile} serves {s.target}'s calibrated 3-bit copies and none is available: download them with "
+            f"`hibana fetch {s.target} --w3-only` "
+            f"(or `python -m hibana.weights.w3_checkpoint fetch --target {s.target} --root {s.w3_root}`), "
+            "set HIBANA_W3_CHECKPOINT, " + (f"serve --exact, or set {fallback}" if fallback else "or serve --exact")
+        )
     missing = TARGET_SETTINGS[s.target].get("w3_missing")
     if missing:
         s.warnings.append(f"no calibrated 3-bit checkpoint: {missing.format(profile=s.profile)}; calibrate with "

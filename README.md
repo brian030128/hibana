@@ -158,10 +158,12 @@ uv run hibana serve qwen4               # http://127.0.0.1:30008
 Mistral's 95B hybrid mixture-of-experts model (7B active, Gated Delta Product + Sparse MQA), on one Spark.
 
 ```bash
-uv run hibana serve nemochonk           # http://127.0.0.1:30009
+uv run hibana serve nemochonk           # http://127.0.0.1:30009 (auto-downloads model + 3-bit copy)
+uv run hibana fetch nemochonk --w3-only # optional: pre-download & import the 3-bit copy ahead of time
 ```
 
-- **Download:** 99 GB, the model (63 GB) and its 3-bit copy (36 GB)
+- **Download:** 99 GB, the model (63 GB) and its 3-bit copy (36 GB; first-time import needs ~36 GB of temporary free disk beside the download while packing, cleaned up afterwards)
+- **3-bit copy note:** `fast` (default) and `throughput` require the calibrated 3-bit copy (`hibana serve nemochonk` fetches it automatically and prints `3-bit copies: on (...)` at startup; it refuses to start without it unless `--exact` or `HIBANA_W3_DECODE=0` is set)
 - **Input:** text, and images with `HIBANA_VISION=1` ([images](docs/api.md#images))
 - **Draft:** its own MTP head
 - **Checkpoints:** [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview),
@@ -197,6 +199,7 @@ Not sure which to pick? Side by side:
 | | |
 |---|---|
 | `hibana serve <model>` | Serve a model in the foreground (`27b`, `flashnext`, `nemotron`, `bolt`, `inkling`, `qwen4`, `nemochonk`) |
+| `hibana fetch <model>` | Pre-download the pinned checkpoint and calibrated 3-bit copy without serving (`--w3-only` for just the 3-bit copy, `--exact` to skip it) |
 | `hibana serve <model> --detach` | The same as a background service; `hibana stop`, `hibana logs -f` |
 | `hibana serve <model> --exact` | The model's own outputs, for benchmarks (the default `fast` profile is faster and slightly lossy; also `--throughput`) |
 | `hibana serve <model> --tp 2` | The Qwen models on two Sparks linked by their ConnectX ports ([tensor parallel](docs/tensor-parallel.md)) |

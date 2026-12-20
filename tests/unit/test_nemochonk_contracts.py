@@ -222,3 +222,19 @@ def test_p0_regression_guards_adaptive_batch_grammar_and_workspaces():
         g.tool_call([{"type": "function", "function": {"parameters": {"type": "object"}}}], None, True)
     with pytest.raises(ValueError, match="unsupported tool schema"):
         g.tool_call([{"type": "function", "function": {"name": "bad", "parameters": {"type": "bogus_type"}}}], None, True)
+
+
+def test_load_nemochonk_fails_fast_with_download_hint_without_3bit_checkpoint(tmp_path):
+    from hibana.model.nemochonk.model import load_nemochonk
+
+    # Missing HIBANA_W3_CHECKPOINT fails immediately before reading snapshot or allocating GPU memory.
+    with engine_config.using(replace(engine_config.current(), w3_decode=True, w3_checkpoint=None)):
+        with pytest.raises(ValueError, match="hibana fetch nemochonk --w3-only"):
+            load_nemochonk(tmp_path / "nonexistent-snapshot", device="cpu")
+
+    # Pointing at a directory without manifest.json also fails fast with the download hint.
+    empty = tmp_path / "empty-w3"
+    empty.mkdir()
+    with engine_config.using(replace(engine_config.current(), w3_decode=True, w3_checkpoint=str(empty))):
+        with pytest.raises(FileNotFoundError, match="hibana fetch nemochonk --w3-only"):
+            load_nemochonk(tmp_path / "nonexistent-snapshot", device="cpu")
