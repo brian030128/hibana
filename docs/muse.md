@@ -77,6 +77,10 @@ embeddings before their norm and the outputs of the target layers it names, and 
 nor the softcap. `throughput` verifies 7 drafts from 8 requests on (`HIBANA_SPEC_DEPTHS=8:7,16:7`): past about 128 rows
 the products are bound by compute, so a deep tail costs more than it returns.
 
+Past its 2,048-token window the draft reads the pages the target attends to most (HiDraft,
+[operations](operations.md#settings)), ranked by the queries and keys of layer 27, the middle full layer. Its pages go to
+`draft-pages/` under this target's SSD directory although the SSD tier is off. `HIBANA_HIDRAFT=0` keeps the window.
+
 ## Chat format
 
 A reply is a sequence of messages, each to a recipient: those to itself are the reasoning, those to the user the

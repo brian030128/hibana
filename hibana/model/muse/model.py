@@ -155,6 +155,8 @@ class Muse:
         x = sandwich(None, hidden, None, self.layers[0].input_norm, 0.0, c.RMS_NORM_EPS)
         for layer in self.layers:
             last = layer.index + 1 == c.NUM_LAYERS
+            if layer.index == ctx.feature_request.queries:
+                layer.attn.tap = (out.setdefault("features", {}), ctx.mode == "verify")
             x = layer.forward(x, hidden, self.final_norm if last else self.layers[layer.index + 1].input_norm, ctx.positions, layout, ctx.kv_pool)
             if layer.index in ctx.feature_request.layers:  # a draft reads its tapped layers' outputs
                 out.setdefault("features", {})[layer.index] = hidden.clone()
