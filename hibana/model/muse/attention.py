@@ -71,6 +71,9 @@ def reference(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, window: int | N
 
 
 class Attention:
+    tap = None  # the forward's feature dict while this layer's queries are requested (FeatureRequest.queries)
+    signal = None  # called (inside the graph too) once a verification forward has this layer's queries and K/V
+
     def __init__(self, w, prefix: str, index: int, device: torch.device, cos_sin: torch.Tensor):
         self.index, self.local = index, index in c.LOCAL_LAYERS
         # one product: the checkpoint's four projections share their tensor scale
@@ -98,6 +101,11 @@ class Attention:
             attn = layout.local.run(q, pool.cache(self.index))
         else:
             kv_pool.write(self.index, layout.pages, k, v)
+            if self.tap is not None:
+                (features, verify), self.tap = self.tap, None
+                features["queries"] = q.reshape(t, Q)
+                if verify and self.signal is not None:
+                    self.signal()
             attn = layout.full.run(q, kv_pool.cache(self.index), kv_cache_sf=kv_pool.scales(self.index))
         return self.o(gated(attn.reshape(t, Q), gate))
 
