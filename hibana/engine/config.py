@@ -122,7 +122,7 @@ class EngineConfig:
     max_batch: int = 4                        # HIBANA_MAX_BATCH: most requests decoded together, 1-128 (the throughput profile: 16)
     max_queued: int = 0                       # HIBANA_MAX_QUEUED: requests queued before HTTP 429, at least the profile's (0: the profile's)
     reasoning_effort: str = ""                # HIBANA_REASONING_EFFORT: none (thinking off) | minimal | low | medium | high | xhigh | max for chat and Messages requests that set neither thinking nor an effort ("": on, the template's default)
-    cuda_arch: str = "12.1a"                  # HIBANA_CUDA_ARCH for the JIT-built CUDA kernels
+    cuda_arch: str | None = None             # HIBANA_CUDA_ARCH for the JIT-built CUDA kernels; None: the GPU's (hardware.gb10.GPUS)
     tp_allreduce: str = "rdma"                # HIBANA_TP_ALLREDUCE: rdma (the one-shot/ring RDMA collective for tensor-parallel ranks) or nccl (every one on NCCL, as vLLM)
     # --- weights and numerics
     w3_decode: bool = False                   # HIBANA_W3_DECODE: 3-bit decode copies for calls of <= 128 rows (the 27B's layers and FP8 draft; Flash-Next's trunk <= 64; Inkling's experts at every call)
@@ -229,7 +229,7 @@ class EngineConfig:
             max_batch=_int(e, "HIBANA_MAX_BATCH", 4),
             max_queued=_int(e, "HIBANA_MAX_QUEUED", 0),
             reasoning_effort=_str(e, "HIBANA_REASONING_EFFORT", "").lower(),
-            cuda_arch=_str(e, "HIBANA_CUDA_ARCH", "12.1a"),
+            cuda_arch=_str(e, "HIBANA_CUDA_ARCH"),
             tp_allreduce=_str(e, "HIBANA_TP_ALLREDUCE", "rdma"),
             w3_decode=_flag(e, "HIBANA_W3_DECODE"),
             w3_checkpoint=_str(e, "HIBANA_W3_CHECKPOINT"),

@@ -6,6 +6,8 @@ import sys
 import textwrap
 import time
 
+import pytest
+
 from hibana import target as targets
 from hibana.engine.config import EngineConfig
 from hibana.kernels import builds
@@ -27,7 +29,7 @@ def test_a_child_builds_each_needed_extension_without_loading_it_in_the_server(t
     import fake_ext
     monkeypatch.setattr(builds, "needed", lambda *a, **k: [fake_ext.module])
     started = time.monotonic()
-    builds.start(None, EngineConfig())
+    builds.start(None, EngineConfig(cuda_arch="12.1a"))
     assert time.monotonic() - started < 0.2  # the caller goes on loading weights
     builds.wait()
     assert int((tmp_path / "built").read_text()) != os.getpid()
@@ -37,6 +39,7 @@ def test_a_child_builds_each_needed_extension_without_loading_it_in_the_server(t
 def test_children_run_in_their_own_session(monkeypatch):
     """A Ctrl-C or stop of the server's process group must not kill a build mid-way (torch's lock file would stay)."""
     calls = []
+    monkeypatch.setenv("TORCH_CUDA_ARCH_LIST", "11.0a")
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append((cmd, kw)))
     from hibana.kernels import w3
     monkeypatch.setattr(builds, "needed", lambda *a, **k: [w3._module])
@@ -44,7 +47,30 @@ def test_children_run_in_their_own_session(monkeypatch):
     builds.wait()
     (cmd, kw), = calls
     assert cmd[0] == sys.executable and cmd[-2:] == ["hibana.kernels.w3", "_module"] and kw["start_new_session"]
-    assert kw["env"]["HIBANA_CUDA_ARCH"] == "12.0"  # the server's arch, whatever the child's environment says
+    assert kw["env"]["HIBANA_CUDA_ARCH"] == "12.0" and "TORCH_CUDA_ARCH_LIST" not in kw["env"]
+
+
+def test_build_tag_handles_unset_and_empty_arch_list(monkeypatch):
+    from hibana.hardware import gb10
+    monkeypatch.setattr(gb10, "build_arch", lambda: "11.0a")
+    for initial in (None, ""):
+        monkeypatch.delenv("TORCH_CUDA_ARCH_LIST", raising=False)
+        if initial is not None:
+            monkeypatch.setenv("TORCH_CUDA_ARCH_LIST", initial)
+        assert gb10.build_tag() == "sm110a" and os.environ["TORCH_CUDA_ARCH_LIST"] == "11.0a"
+    monkeypatch.setenv("TORCH_CUDA_ARCH_LIST", "12.1a")
+    assert gb10.build_tag() == "sm121a"
+
+
+@pytest.mark.parametrize("arch, built", [("12.1a", 3), ("11.0a", 1)])
+def test_only_sm120_builds_the_block_scaled_mma_kernels(monkeypatch, arch, built):
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append(cmd[-2]))
+    from hibana.kernels import nemotron_moe, nvfp4_moe, w3
+    monkeypatch.setattr(builds, "needed", lambda *a, **k: [w3._module, nvfp4_moe._module, nemotron_moe._module])
+    builds.start(None, EngineConfig(cuda_arch=arch))
+    builds.wait()
+    assert len(calls) == built and "hibana.kernels.w3" in calls
 
 
 def test_wait_logs_only_a_wait_worth_noting(monkeypatch):
@@ -52,7 +78,7 @@ def test_wait_logs_only_a_wait_worth_noting(monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: time.sleep(0.6))
     from hibana.kernels import w3
     monkeypatch.setattr(builds, "needed", lambda *a, **k: [w3._module])
-    builds.start(None, EngineConfig())
+    builds.start(None, EngineConfig(cuda_arch="12.1a"))
     assert builds.wait(lines.append) > 0.5 and lines and "hibana.kernels.w3" in lines[0]
     assert builds.wait(lines.append) < 0.5 and len(lines) == 1  # nothing left: no line
 

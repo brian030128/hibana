@@ -147,9 +147,10 @@ Not sure which to pick? Side by side:
 ## Requirements
 
 - One NVIDIA GB10 (SM 12.1, a DGX Spark; two linked by their ConnectX ports for
-  [tensor parallel](docs/tensor-parallel.md)), `aarch64`, about 128 GB unified memory.
-- NVIDIA driver 580 or newer and the CUDA 13 toolkit in `/usr/local/cuda` (DGX OS ships it; the GB10 kernels compile
-  on first use, about 2.5 minutes once).
+  [tensor parallel](docs/tensor-parallel.md)), `aarch64`, about 128 GB unified memory. One Jetson AGX Thor (SM 11.0)
+  also serves, on one device ([Thor](docs/operations.md#jetson-agx-thor)).
+- NVIDIA driver 580 or newer and the CUDA 13 toolkit in `/usr/local/cuda` (DGX OS and JetPack 7 ship it; the kernels
+  compile on first use, about 2.5 minutes once on a GB10).
 - [uv](https://docs.astral.sh/uv/), which installs the tested Python 3.12.
 - Disk for the model (above), plus 10 GiB that the download check keeps spare
   ([operations](docs/operations.md#prerequisites)).

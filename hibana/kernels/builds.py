@@ -9,7 +9,7 @@ takes 0.9 GiB, which the pool plan would count as gone beside the first-use allo
 a child in its own session finishes its build when the server is stopped, where a killed build leaves the lock behind.
 So a server (or a tool calling `target.load_model`) that exits before `wait` leaves its children to finish their builds
 in the background: the next start finds them built. A child compiles for the server's own HIBANA_CUDA_ARCH, which it
-is given whatever its environment says (the build directory is keyed by the sources alone).
+is given whatever its environment says (the build directory is keyed by the sources and arch).
 """
 from __future__ import annotations
 
@@ -66,14 +66,26 @@ def _build(loader, arch: str) -> None:
 def _child_env(arch: str) -> dict:
     """The server's environment with its own CUDA arch: the child's loader reads the arch from there."""
     env = dict(os.environ)
-    env.update(HIBANA_CUDA_ARCH=arch)
+    env.pop("TORCH_CUDA_ARCH_LIST", None)
+    env["HIBANA_CUDA_ARCH"] = arch
     return env
 
 
 def start(target, cfg, tp_size: int = 1) -> None:
     """Compile what `needed` lists, each in a child process, while the caller loads the weights."""
-    for loader in needed(target, cfg, tp_size):
-        thread = threading.Thread(target=_build, args=(loader, cfg.cuda_arch), name=f"build {loader.__module__}", daemon=True)
+    loaders = needed(target, cfg, tp_size)
+    if not loaders:
+        return
+    arch = cfg.cuda_arch
+    if not arch:
+        import torch
+        from hibana.hardware.gb10 import cuda_arch
+        arch = cuda_arch(torch.cuda.current_device())
+    if not arch.startswith("12."):  # SM120's block-scaled MMA, never called off it (`nvfp4_moe.supports`, Nemotron's small_rows)
+        from hibana.kernels import nemotron_moe, nvfp4_moe
+        loaders = [x for x in loaders if x not in (nemotron_moe._module, nvfp4_moe._module)]
+    for loader in loaders:
+        thread = threading.Thread(target=_build, args=(loader, arch), name=f"build {loader.__module__}", daemon=True)
         thread.start()
         _builds.append(thread)
 

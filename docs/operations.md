@@ -2,9 +2,10 @@
 
 ## Prerequisites
 
-One NVIDIA GB10 (SM 12.1, a DGX Spark; two for [tensor parallel](tensor-parallel.md)), `aarch64`, about 128 GB
-unified memory, NVIDIA driver 580 or newer, the CUDA 13 toolkit in `/usr/local/cuda` (DGX OS ships it; FlashInfer
-and Hibana compile their GB10 kernels on first use, Hibana's CUDA extensions while the weights load) and
+One NVIDIA GB10 (SM 12.1, a DGX Spark; two for [tensor parallel](tensor-parallel.md)) or one Jetson AGX Thor (SM 11.0,
+[below](#jetson-agx-thor)), `aarch64`, about 128 GB unified memory, NVIDIA driver 580 or newer, the CUDA 13 toolkit in
+`/usr/local/cuda` (DGX OS and JetPack 7 ship it; FlashInfer and Hibana compile their kernels for the GPU on first use,
+Hibana's CUDA extensions while the weights load) and
 [uv](https://docs.astral.sh/uv/). `--detach` also needs a user systemd session (`loginctl enable-linger` keeps it after
 logout).
 
@@ -17,6 +18,22 @@ and on one Spark `nemotron` ([Nemotron 3.5 Super](nemotron.md)),
 Super, about 20 GB for Inkling, 47 GB for Qwen4, and in `fast` and `throughput` the calibrated 3-bit checkpoint: 10,
 51 and 49 GB, 9.5 GB for Inkling, none for Qwen4) after checking free disk; serving itself runs
 offline.
+
+### Jetson AGX Thor
+
+A Jetson AGX Thor (JetPack 7, SM 11.0) serves on one device; tensor and data parallel need a GB10's
+ConnectX ports. Its Blackwell GPU has 20 SMs to GB10's 48 and the SM100 family's tensor cores, not SM120's, so the
+kernels built for GB10's alone take their general paths there:
+
+- the NVFP4 prefill GEMMs and FP8 prefill projections use Thor's own tuned SM100 CUTLASS tactics and cuBLASLt
+  algorithms, and the QSA sparse-attention prefill kernels compile for `sm_110`;
+- routed NVFP4 MoE takes FlashInfer's CUTLASS MoE (GB10: FlashInfer's b12x MoE and Hibana's small-call MoE kernels
+  `nvfp4_moe` and `nemotron_moe`, which use SM120's block-scaled MMA);
+- GDN prefill, the 27B's 16-row verify GEMM and MLP fusion, and Flash-Next's split-K inject GEMV take their Triton or
+  cuBLAS paths.
+
+The CUDA extensions build for `11.0a` (`HIBANA_CUDA_ARCH`'s default follows the GPU). Run the board at full power
+(`sudo nvpmodel -m 0`, then `sudo jetson_clocks`) before measuring.
 
 ## Install and serve
 
@@ -111,7 +128,7 @@ Further settings, for tuning, diagnostics and the tools (defaults from `engine/c
 | `HIBANA_TRUNK_KEEP_BF16` | unset | A diagnostic: a regex of Flash-Next trunk projections kept in BF16 |
 | `HIBANA_DEBUG_SYNC` | off | `1` synchronizes after each phase, so an asynchronous CUDA fault names the phase and batch that launched it |
 | `HIBANA_EXIT_ON_FAILURE` | off | `1` ends the process when the engine fails (a CUDA error, say), so a supervisor (Docker's restart policy, systemd's `Restart=`) can start it again; off, the server stays up and `/health` answers 503 until restarted by hand. On two Sparks a failure always ends it |
-| `HIBANA_CUDA_ARCH` | `12.1a` | The architecture the CUDA kernels built on first use target |
+| `HIBANA_CUDA_ARCH` | the GPU's: `12.1a` on GB10, `11.0a` on Thor | The architecture the CUDA kernels built on first use target; each architecture keeps its own builds |
 | `HIBANA_CLAUDE_MODEL` | `claude-hibana-<model>`, e.g. `claude-hibana-nemotron-3.5-super` | The model id `hibana launch claude` gives Claude Code (it accepts only ids containing "claude") |
 | `HIBANA_CLAUDE_CONFIG` | `~/.claude-hibana` | Claude Code's configuration directory under `hibana launch claude`, apart from the user's own |
 | `HIBANA_EVALS` | unset (the `eval` group) | A sharar-eval checkout for `tools/evaluate.py`, `tools/h2h_pr.py` and `tools/lossy_gate.py` (`--evals`) |
