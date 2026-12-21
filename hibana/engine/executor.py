@@ -823,11 +823,13 @@ class Executor:
         a = self.admit(random_ids(300, 11, *text), params)
         self.prefill(a, max_tokens=256)  # chunk 1
         self.prefill(a)  # chunk 2 with prefix
-        b = self.admit(random_ids(40, 12, *text), params)
-        c = self.admit(random_ids(70, 13, *text), params)
-        self.prefill_batch([(b, 40), (c, 70)])
-        for r in (a, b, c):
-            self.release(r)
+        self.release(a)
+        if self.max_batch >= 2:
+            b = self.admit(random_ids(40, 12, *text), params)
+            c = self.admit(random_ids(70, 13, *text), params)
+            self.prefill_batch([(b, 40), (c, 70)])
+            self.release(b)
+            self.release(c)
         # A full solo chunk and a tail with its prefix, as a long prompt arriving alone prefills, so the first long
         # request does not pay the first use of the long-chunk paths (their kernels' setup and the allocator's growth to
         # the chunk's activations): on Thor the first 13.6K-token prompt took 10 s to minutes against 3 to 8 s after
@@ -849,12 +851,14 @@ class Executor:
             spec_params = SamplingParams(max_new_tokens=max(12 if self.max_batch <= 4 else 64, 1 + rounds * self.spec.steps),
                                          ignore_eos=True)
             d = self.admit(random_ids(50, 14, *text), spec_params)
-            e = self.admit(random_ids(60, 15, *text), spec_params)
             self.prefill(d)
-            self.prefill(e)
             self.decode_step([d])
-            self.decode_step([d, e][:self.max_batch])
-            live = [d, e]
+            live = [d]
+            if self.max_batch >= 2:
+                e = self.admit(random_ids(60, 15, *text), spec_params)
+                self.prefill(e)
+                live.append(e)
+                self.decode_step(live)
             for size in (4, 8, 16):  # every captured size, so no round pays a first-use compile
                 if self.max_batch < size:
                     break

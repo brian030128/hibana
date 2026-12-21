@@ -23,6 +23,7 @@ class WarmupExecutor:
         req = SimpleNamespace(ids=ids, params=params)
         self.admitted.append(req)
         self.live.add(id(req))
+        assert len(self.live) <= self.max_batch
         return req
 
     def prefill(self, req, max_tokens=None):
@@ -31,6 +32,7 @@ class WarmupExecutor:
         self.chunks.append((len(req.ids), max_tokens))
 
     def prefill_batch(self, chunks):
+        assert 0 < len(chunks) <= self.max_batch
         for req, _ in chunks:
             self.prefill(req)
 
