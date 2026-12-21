@@ -13,7 +13,9 @@ is given whatever its environment says (the build directory is keyed by the sour
 """
 from __future__ import annotations
 
+import hashlib
 import os
+from pathlib import Path
 import subprocess
 import sys
 import threading
@@ -22,15 +24,43 @@ import time
 _builds: list[threading.Thread] = []
 
 
+def load_cuda_extension(prefix: str, src: Path, *, extra_cuda_cflags: list[str] | None = None):
+    """Build (or load cached) JIT CUDA extension keyed by SHA-256 of `src`, arch, and `extra_cuda_cflags`."""
+    from torch.utils.cpp_extension import load
+
+    from hibana.hardware.gb10 import build_tag
+
+    tag = build_tag()
+    arch = os.environ["TORCH_CUDA_ARCH_LIST"]
+    cflags = extra_cuda_cflags if extra_cuda_cflags is not None else ["-O3", "--use_fast_math"]
+    h = hashlib.sha256(src.read_bytes())
+    h.update(f"\0{arch}\0{' '.join(cflags)}".encode())
+    revision = h.hexdigest()[:16]
+    return load(
+        name=f"{prefix}_{revision}_{tag}",
+        sources=[str(src)],
+        extra_cuda_cflags=cflags,
+        verbose=False,
+    )
+
+
 def needed(target, cfg, tp_size: int = 1) -> list:
     """The extension loaders serving `target` under `cfg` calls at its first uses. A loader missing here still builds
     at its first use, as before; one listed that the target never calls only costs its build."""
-    from hibana.kernels import (fp8_gemv_cuda, gdn_verify, inkling, kv_copy, nemotron_moe, nvfp4_moe,
+    from hibana.kernels import (fp8_gemv_cuda, gdn_verify, inkling, kv_copy, nemotron_moe, nf12, nvfp4_moe,
                                 verify_attn_cuda, w3)
     spec = cfg.spec not in (None, "", "0")  # the server installs its resolved depth; None: a tool without speculation
     loaders = []
     if target.family == "inkling":
         loaders.append(inkling._module)
+        if cfg.inkling_trunk == "nf12":
+            loaders.append(nf12._module)
+    if target.family == "nemochonk":
+        from hibana.kernels import dsa_indexer, gdp, mxfp4_moe, mxfp8, sparse_mqa, wide_residual
+        loaders += [gdp._module, gdp._conv_module, mxfp4_moe._module, mxfp8._small_module,
+                    sparse_mqa._module, dsa_indexer._module, wide_residual._module]
+        if cfg.nemochonk_trunk == "nf12":
+            loaders.append(nf12._module)
     if target.name == "nemotron":
         loaders.append(nemotron_moe._module)
         if not cfg.w3_decode or (spec and cfg.proposer == "mtp"):  # the FP8 trunk's decode rows, or the MTP layer's

@@ -57,6 +57,13 @@ def verify_bytes(batch, steps, strategy, target=None):
         return ssm * steps + conv
     if t.recurrence == 'mamba2':  # kernels/mamba2.AcceptedState: x | B | C, dt and exp(dt A), the verified positions
         return layers * batch * steps * (t.conv_dim * 2 + t.linear_num_value_heads * 2 * 4) + batch * steps * 4 + conv
+    if t.recurrence == 'gdp':  # kernels/gdp.AcceptedState: U Householder raw K/V + gates + betas
+        u = t.linear_num_householder
+        compact = layers * batch * steps * (
+            u * (t.linear_num_key_heads * t.linear_key_head_dim + t.linear_num_value_heads * t.linear_value_head_dim) * 2
+            + t.linear_num_value_heads * (1 + u) * 4
+        )
+        return compact + conv
     compact = layers * batch * steps * ((t.linear_num_key_heads * t.linear_key_head_dim + t.linear_num_value_heads * t.linear_value_head_dim) * 2
                                         + t.linear_num_value_heads * 2 * 4)
     return compact + conv
@@ -77,7 +84,7 @@ def budget(spec, batch, *, cache_slots=96, target=None):
             # The expert tensors (most of the bytes) are stored FP8 and loaded one expert at a time.
             weights, largest = weights // 2, 4 * 2**20
         fixed += weights + 2 * largest + 128 * 2**20
-        page_bytes = 2 * t.num_kv_heads * t.head_dim * 2
+        page_bytes = 2 * t.num_kv_heads * t.head_dim * 2 + t.index_row_bytes
     elif spec.name == 'dflash2':
         from hibana.proposers.factory import draft_snapshot
         snapshot = draft_snapshot(spec.name, spec.draft_dir, t)  # the checkpoint served: pinned, or --draft DIR

@@ -24,10 +24,11 @@ ALIASES = {"27b": "qwen38", "27B": "qwen38", "qwen38": "qwen38", "qwen3.8-27b": 
            "flashnext": "flashnext", "flash-next": "flashnext", "Flash-Next": "flashnext",
            "nemotron": "nemotron", "nemotron-super": "nemotron", "Nemotron": "nemotron",
            "inkling": "inkling", "inkling-2-mini": "inkling", "Inkling": "inkling",
-           "qwen4": "qwen4", "qwen4-35b": "qwen4", "Qwen4": "qwen4", "35b": "qwen4", "35B": "qwen4"}
-TARGET_CHOICES = ("27b", "flashnext", "nemotron", "inkling", "qwen4", "qwen38", "flash-next", "nemotron-super",
-                  "inkling-2-mini", "qwen4-35b", "35b")
-SERVED = ("27b", "flashnext", "nemotron", "inkling", "qwen4")  # one name per target, in the order `status`, `stop` and the clients look
+           "qwen4": "qwen4", "qwen4-35b": "qwen4", "Qwen4": "qwen4", "35b": "qwen4", "35B": "qwen4",
+           "nemochonk": "nemochonk", "NemoChonk": "nemochonk", "nemochonk-95b": "nemochonk"}
+TARGET_CHOICES = ("27b", "flashnext", "nemotron", "inkling", "qwen4", "nemochonk", "qwen38", "flash-next",
+                  "nemotron-super", "inkling-2-mini", "qwen4-35b", "35b", "nemochonk-95b")
+SERVED = ("27b", "flashnext", "nemotron", "inkling", "qwen4", "nemochonk")  # one name per target, in the order `status`, `stop` and the clients look
 SERVE_HINT = "hibana serve " + ", ".join(SERVED[:-1]) + " or " + SERVED[-1]  # what to run when nothing is serving
 
 # What each target serves when nothing else says so (port, service, drafter: the HIBANA_* keys), and what the launcher
@@ -71,10 +72,15 @@ TARGET_SETTINGS = {
               # no published 3-bit copies yet: HIBANA_W3_DECODE=1 serves a calibration named by HIBANA_W3_CHECKPOINT
               # (or w3-checkpoints/qwen4-current), else the FP8 trunk and NVFP4 experts
               "w3_missing": "the FP8 trunk and the checkpoint's NVFP4 experts"},
+    "nemochonk": {"HIBANA_SERVICE": "hibana-nemochonk", "HIBANA_PORT": "30009", "HIBANA_PROPOSER": "mtp",
+                  "HIBANA_VERIFY_STATE": "reconstruct", "recurrence": "gdp",
+                  "w3_calibrated_only": True, "w3_required": True,
+                  "w3_fallback": "HIBANA_W3_DECODE=0 to serve the FP8 trunk and MXFP4 experts instead",
+                  "fp8_kv_only": True},
 }
 # The recurrent-state formats each recurrence stores (HIBANA_SSM_STATE, cache/ssm_format.py): the per-window integer
-# formats on both, Mamba-2's FP16 with stochastic rounding.
-SSM_STATES = {"gdn": ("fp32", "int8", "int4"), "mamba2": ("fp32", "fp16_sr", "int8", "int4")}
+# formats on GDN and Mamba-2, Mamba-2's FP16 with stochastic rounding, and FP32 on GDP.
+SSM_STATES = {"gdn": ("fp32", "int8", "int4"), "mamba2": ("fp32", "fp16_sr", "int8", "int4"), "gdp": ("fp32",)}
 
 # The serving profiles: the default of every speed/fidelity knob a setting does not fix.
 #   exact     the target's own distribution: exact acceptance, no lossy weight copies (benchmarks)
@@ -100,6 +106,8 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
     `proposer` (None: the target's own)."""
     if target == "nemotron":
         return nemotron_defaults(profile)
+    if target == "nemochonk":
+        return nemochonk_defaults(profile)
     if target == "inkling":
         if profile not in PROFILE_NAMES:
             raise ValueError(f"unknown serving profile {profile!r} (choose from {', '.join(PROFILE_NAMES)})")
@@ -324,6 +332,61 @@ def nemotron_defaults(profile: str) -> dict[str, str]:
     return p
 
 
+def nemochonk_defaults(profile: str) -> dict[str, str]:
+    """NemoChonk-Nano-95B-A7B-Preview profiles (one Spark, its in-checkpoint MTP head)."""
+    if profile not in PROFILE_NAMES:
+        raise ValueError(f"unknown serving profile {profile!r} (choose from {', '.join(PROFILE_NAMES)})")
+    p = {
+        "HIBANA_ACCEPT_DEFAULT": "off",
+        "HIBANA_ACCEPT_SOFT": "0",
+        "HIBANA_W3_DECODE": "0",
+        "HIBANA_DEVICE_ACCEPT": "0",
+        "HIBANA_MOE_KEEP": "0",
+        "HIBANA_MOE_BUDGET": "0",
+        "HIBANA_NEMOCHONK_LM_HEAD": "bf16",
+        "HIBANA_NEMOCHONK_TRUNK": "nf12",
+        # drafts only: every drafted token is still verified by the target, so the 2-bit head leaves the output as it was
+        "HIBANA_DRAFT_HEAD": "w2",
+        "HIBANA_MAX_BATCH": "4",
+        "HIBANA_SPEC": "3",
+        "HIBANA_SSD": "1",
+        "HIBANA_SSM_STATE": "fp32",
+        "HIBANA_KV_FORMAT": "fp8",
+        "HIBANA_STABLE_NUMERICS": "1",  # the exact arithmetic (model/nemochonk/config.py exact_arithmetic)
+    }
+    if profile == "exact":
+        return p
+    p.update(
+        HIBANA_STABLE_NUMERICS="0",
+        HIBANA_SPEC="6",
+        HIBANA_SPEC_DEPTHS="2:5,4:4",
+        HIBANA_SPEC_STEP_COST="0.10",
+        HIBANA_SPEC_ADAPTIVE_BATCH="8",
+        HIBANA_DRAFT_HEAD="w2",
+        HIBANA_DRAFT_HEAD_RESCORE="16",
+        HIBANA_W3_DECODE="1",
+        HIBANA_NEMOCHONK_TRUNK="fp8",
+        HIBANA_NEMOCHONK_LM_HEAD="w3",
+        HIBANA_DEVICE_ACCEPT="1",
+        HIBANA_MTP_SAMPLE="1",
+        HIBANA_ACCEPT_DEFAULT="2:0.5",
+        HIBANA_ACCEPT_SOFT="0.25",
+        HIBANA_ACCEPT_SOFT_GATE="3:2.0",
+        # expert sharing (model/nemochonk/moe.py: each verify row keeps up to 6 experts, a call reads at most
+        # min(128, 24 x requests) distinct experts across 512): paired LiveCodeBench v6 (175 problems, high,
+        # min_p=0.005, C=8) scored 85.7% at cap=128 vs 86.9% exact bf16 (p=0.73, 0 compile errors), whereas
+        # 6/24:96 and 4/16:48 both dropped to 80.6% (p<=0.013); 24:128 also speeds up C=1/2/4/8 (+8.9%/+8.4%/+4.4%/+10.1%)
+        HIBANA_MOE_KEEP="6",
+        HIBANA_MOE_BUDGET="24:128",
+    )
+    if profile == "throughput":
+        p.update(
+            HIBANA_MAX_BATCH="16",
+            HIBANA_SPEC_DEPTHS="2:5,4:4,8:3,16:3",
+        )
+    return p
+
+
 DEFAULT_CONTEXT = 262144
 
 
@@ -331,7 +394,7 @@ def target_name(name: str | None) -> str:
     try:
         return ALIASES[name or "qwen38"]
     except KeyError:
-        raise ValueError(f"unknown target {name!r} (choose 27b, flashnext, nemotron, inkling or qwen4)") from None
+        raise ValueError(f"unknown target {name!r} (choose 27b, flashnext, nemotron, inkling, qwen4 or nemochonk)") from None
 
 
 def model_config(name: str):
@@ -344,6 +407,8 @@ def model_config(name: str):
         from hibana.model.inkling import config as c
     elif name == "qwen4":
         from hibana.model.qwen4 import config as c
+    elif name == "nemochonk":
+        from hibana.model.nemochonk import config as c
     else:
         from hibana.model import qwen38_config as c
     return c
@@ -574,6 +639,8 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     depths = values.get("HIBANA_SPEC_DEPTHS", "")
     _check(not depths or re.fullmatch(r"\d+:\d+(,\d+:\d+)*", depths) is not None, "HIBANA_SPEC_DEPTHS must be BUCKET:DEPTH pairs, e.g. 8:1,16:0")
     _check(values.get("HIBANA_SPEC_POLICY", "fixed") in ("fixed", "budget"), "HIBANA_SPEC_POLICY must be fixed or budget")
+    ab = values.get("HIBANA_SPEC_ADAPTIVE_BATCH", "0")
+    _check(ab.isdigit(), "HIBANA_SPEC_ADAPTIVE_BATCH must be a non-negative integer (0 = default 4)")
     _check(values.get("HIBANA_FLASHNEXT_EXPERTS", "w3") in ("w3", "nvfp4"), "HIBANA_FLASHNEXT_EXPERTS must be w3 or nvfp4")
     _check(values.get("HIBANA_DRAFT_HEAD", "fp8") in ("fp8", "w3", "w2"), "HIBANA_DRAFT_HEAD must be fp8, w3 or w2")
     _check(values.get("HIBANA_QSA_SPARSE_GRAPHS", "1") in ("0", "1"), "HIBANA_QSA_SPARSE_GRAPHS must be 0 or 1")
@@ -583,7 +650,10 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     _check(values.get("HIBANA_PLE_RESIDENT") != "1" or tp > 1 or name == "qwen4",
            "HIBANA_PLE_RESIDENT=1 holds the whole PLE table on one Spark for Qwen4 only")
     ssm_states = SSM_STATES[TARGET_SETTINGS[name].get("recurrence", "gdn")]
-    _check(values.get("HIBANA_SSM_STATE", "fp32") in ssm_states, "HIBANA_SSM_STATE must be " + ", ".join(ssm_states[:-1]) + " or " + ssm_states[-1])
+    ssm_choices = ", ".join(ssm_states[:-1]) + " or " + ssm_states[-1] if len(ssm_states) > 1 else ssm_states[0]
+    _check(values.get("HIBANA_SSM_STATE", "fp32") in ssm_states, "HIBANA_SSM_STATE must be " + ssm_choices)
+    _check(values.get("HIBANA_NEMOCHONK_LM_HEAD", "bf16") in ("bf16", "fp8", "w3"), "HIBANA_NEMOCHONK_LM_HEAD must be bf16, fp8 or w3")
+    _check(values.get("HIBANA_NEMOCHONK_TRUNK", "nf12") in ("bf16", "nf12", "fp8"), "HIBANA_NEMOCHONK_TRUNK must be bf16, nf12 or fp8")
     kv_format = values.get("HIBANA_KV_FORMAT", "fp8")
     _check(kv_format in ("fp8", "nvfp4", "sim-fp4", "sim-k8v4", "sim-bf16"),
            "HIBANA_KV_FORMAT must be fp8 or nvfp4 (sim-fp4, sim-k8v4, sim-bf16: the accuracy screen)")
@@ -620,6 +690,10 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
         _check(values.get("HIBANA_INKLING_TRUNK", "bf16") in ("bf16", "nf12", "fp8", "w3"), "HIBANA_INKLING_TRUNK must be bf16, nf12, fp8 or w3")
         _check(values.get("HIBANA_INKLING_TRUNK") != "w3" or values.get("HIBANA_W3_DECODE") == "1",
                "HIBANA_INKLING_TRUNK=w3 reads the 3-bit checkpoint's attention copies: set HIBANA_W3_DECODE=1")
+    if name == "nemochonk":
+        _check(spec == 0 or proposer == "mtp", "NemoChonk drafts with its in-checkpoint MTP head (HIBANA_PROPOSER=mtp) or HIBANA_SPEC=0")
+        _check(values.get("HIBANA_DRAFT_VOCAB", "0") == "0",
+               "NemoChonk has no reduced draft vocabulary (HIBANA_DRAFT_VOCAB): its snapshot has no tokenizer.json to rank the ids by")
     _check(proposer in ("mtp", "dflash2", "dspark"), f"HIBANA_PROPOSER must be mtp, dflash2 or dspark (got {proposer!r})")
     _check(proposer != "dspark" or name == "inkling", "HIBANA_PROPOSER=dspark is Inkling's bundled drafter")
     _check(proposer != "mtp" or name != "inkling", "Inkling has no MTP head: HIBANA_PROPOSER=dspark or dflash2")
@@ -638,7 +712,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     _check(2 <= max_context <= DEFAULT_CONTEXT, f"HIBANA_MAX_CONTEXT must be in [2, {DEFAULT_CONTEXT}]")
     if tp > 1:
         _check(name in ("qwen38", "flashnext", "qwen4", "nemotron"),
-               "tensor parallel serves the 27B, Flash-Next, Qwen4 and Nemotron (Inkling serves on one Spark)")
+               "tensor parallel serves the 27B, Flash-Next, Qwen4 and Nemotron (Inkling and NemoChonk serve on one Spark)")
         _check(name != "nemotron" or values.get("HIBANA_W3_DECODE") == "1",
                "Nemotron serves tensor-parallel with its 3-bit experts (fast, throughput): exact serves on one Spark")
         _check(not (name == "qwen38" and spec and proposer == "mtp"),

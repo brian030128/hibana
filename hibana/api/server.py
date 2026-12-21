@@ -73,6 +73,11 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
     def chat_detok(stop) -> Detokenizer:
         """A chat reply's detokenizer: Inkling frames its turn with special tokens the parser reads as text."""
         return Detokenizer(tok, stop, skip_special=chat_format != "inkling")
+
+    def _schema_setting(kwargs: dict, body: dict) -> None:
+        """mistral_common writes a JSON response_format into the prompt's [MODEL_SETTINGS], json_object as this schema."""
+        if chat_format == "mistral" and (spec := _output_spec(body)) is not None and spec[0] != "tool_call":
+            kwargs["json_schema"] = spec[1] if spec[0] == "json_schema" else {"anyOf": [{"type": "object"}, {"type": "array"}]}
     @asynccontextmanager
     async def lifespan(app):
         yield
@@ -104,7 +109,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         return messages, None
     grammar_builder = [grammars]  # made from the tokenizer on the first constrained request
 
-    def _constraint(spec: tuple[str, object], tools: list | None, in_reasoning: bool):
+    def _constraint(spec: tuple[str, object], tools: list | None, in_reasoning: bool, thinking: bool = True):
         """The request's Constraint (engine/grammar.py); compiling runs off the event loop."""
         if chat_format == "inkling":
             raise InvalidRequest("constrained output (response_format, a required or named tool_choice) "
@@ -118,6 +123,8 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                           g.json_object(armed) if kind == "json_object" else g.json_schema(arg, armed))
         except ValueError as exc:
             raise InvalidRequest(str(exc))
+        if chat_format == "mistral" and thinking and armed and g.think_start is not None:  # the model opens [THINK] itself
+            constraint = dataclasses.replace(constraint, armed=False, think_start=g.think_start)
         constrained_stats[kind] += 1
         return constraint
 
@@ -167,7 +174,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         `boundary` the token position where its last message starts: `SamplingParams.message_boundary`, 0 if unknown,
         and the prompt's images for the engine: api/media.py, which with `decode` also checks that new ones decode).
         The boundary costs one more render, of the conversation without its last message, and no second encode."""
-        folded = fold_system_messages(_tool_arguments_as_objects(messages))
+        folded = fold_system_messages(_tool_arguments_as_objects(messages), merge_leading=chat_format != "mistral")
         images = []
         if vision is not None:
             folded, images = await asyncio.to_thread(media.prepare, folded, vision, decode)
@@ -179,7 +186,8 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         rendered = tmpl.render(folded, enable_thinking=thinking, tools=tools, **kwargs)
         ids, at = _message_boundary(markers or tok, rendered, head)
         ids, at, prompt_media = media.expand(ids, at, images, vision) if images else (ids, at, ())
-        return ids, thinking and rendered.rstrip().endswith("<think>"), at, prompt_media
+        think_tag = "[THINK]" if chat_format == "mistral" else "<think>"
+        return ids, thinking and rendered.rstrip().endswith(think_tag), at, prompt_media
 
     async def _submit(ids: list[int], params, prompt_media: tuple = ()) -> Ticket:
         try:
@@ -277,6 +285,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             if not isinstance(messages, list) or not messages:
                 raise InvalidRequest("messages must be a non-empty list")
             kwargs, thinking = _template_kwargs(body, default_effort, efforts=efforts)
+            _schema_setting(kwargs, body)
             if body.get("add_generation_prompt") is not None:
                 if not isinstance(body["add_generation_prompt"], bool):
                     raise InvalidRequest("add_generation_prompt must be a boolean")
@@ -438,6 +447,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             raise HTTPException(400, "messages required")
         messages = _text_only(messages, images=vision is not None)
         kwargs, thinking = _template_kwargs(body, default_effort, efforts=efforts)
+        _schema_setting(kwargs, body)
         tools = None if body.get("tool_choice") == "none" else body.get("tools")  # "none": generate without tool schemas
         messages, stopped = _guard(messages, body)
         if stopped is not None:
@@ -454,7 +464,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         params = _sampling_from(body, max_default=max(1, limit - len(ids)))
         params.message_boundary = boundary
         if spec is not None:
-            params.constraint = await asyncio.to_thread(_constraint, spec, tools, in_reasoning)
+            params.constraint = await asyncio.to_thread(_constraint, spec, tools, in_reasoning, thinking)
         stop = _stops(body)
         n = body.get("n", 1)
         if type(n) is not int or not 1 <= n <= MAX_CHOICES:
@@ -583,6 +593,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         req = messages_api.parse_request(body, images=vision is not None)
         req.messages, req.stopped = _guard(req.messages, body)
         kwargs, thinking = _template_kwargs(body, default_effort, req.thinking, efforts)
+        req.thinking = thinking
         tools = None if choice == "none" else req.tools
         try:
             ids, in_reasoning, at, prompt_media = await _chat_prompt(
@@ -618,7 +629,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             raise InvalidRequest(f"prompt is too long: {len(ids)} tokens > {limit - 1} maximum")
         if isinstance(max_tokens, (int, float)) and not isinstance(max_tokens, bool):
             max_tokens = min(max_tokens, limit - len(ids))  # clients size max_tokens for a larger window
-        sampling = {k: body[k] for k in ("temperature", "top_p", "top_k", "trace", "accept_top_k", "accept_margin", "accept_soft") if k in body}
+        sampling = {k: body[k] for k in ("temperature", "top_p", "top_k", "min_p", "trace", "accept_top_k", "accept_margin", "accept_soft") if k in body}
         # Anthropic's default temperature. top_p 0.95 and top_k 20 are Hibana's defaults, not every checkpoint's
         # generation_config: the fused sampled verify needs a top_k. Claude Code sends no sampling fields; greedy
         # thinking looped to max_tokens in its sessions.
@@ -628,7 +639,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         if forced is not None:
             if not tools:
                 raise InvalidRequest("a tool_choice that requires a call needs tools")
-            params.constraint = await asyncio.to_thread(_constraint, forced, tools, in_reasoning)
+            params.constraint = await asyncio.to_thread(_constraint, forced, tools, in_reasoning, bool(req.thinking))
         stop = _stops({"stop": body.get("stop_sequences")})
         ticket = await _submit(ids, params, prompt_media)
         mid = messages_api.new_id("msg")
@@ -748,10 +759,11 @@ def _message_boundary(tok, rendered: str, head: str) -> tuple[list[int], int]:
     return ids, len(prefix) if 0 < len(prefix) < len(ids) and list(ids[:len(prefix)]) == prefix else 0
 
 
-def fold_system_messages(messages: list[dict]) -> list[dict]:
+def fold_system_messages(messages: list[dict], merge_leading: bool = True) -> list[dict]:
     """The template accepts one system message, first. Clients send more:
     several leading ones (OpenCode) and instructions later in the
-    conversation (Claude Code). Merge the leading run; render a later one in
+    conversation (Claude Code). Merge the leading run (unless `merge_leading`
+    is False: a template that writes each); render a later one in
     place as a user turn in <system-reminder> tags, which keeps the prefix
     before it (and its cache) unchanged. Developer messages have the same
     semantics as system messages."""
@@ -761,7 +773,7 @@ def fold_system_messages(messages: list[dict]) -> list[dict]:
     while lead < len(messages) and isinstance(messages[lead], dict) and messages[lead].get("role") == "system":
         lead += 1
     out = []
-    if lead > 1:
+    if lead > 1 and merge_leading:
         out.append({"role": "system", "content": "\n\n".join(t for t in (_text_of(m.get("content")) for m in messages[:lead]) if t)})
     else:
         out += messages[:lead]
@@ -801,6 +813,9 @@ def _chat_parser(chat_format: str, in_reasoning: bool, tools: list | None):
     if chat_format == "inkling":
         from hibana.api.parsers.inkling import InklingParser
         return InklingParser(in_reasoning, tools=bool(tools))
+    if chat_format == "mistral":
+        from hibana.api.parsers.mistral import MistralParser
+        return MistralParser(in_reasoning, tools=bool(tools))
     return ReasoningParser(in_reasoning, tools=bool(tools))
 
 
@@ -938,10 +953,12 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
                                            "accept_soft_gate": None if accept_soft_gate == (1, 0.0) else
                                            {"accept_top_k": accept_soft_gate[0], "accept_margin": accept_soft_gate[1]}}}
         if spec else None,
-        "attention_backend": "flashinfer",
+        "attention_backend": "flashinfer" if served.use_flashinfer else "sparse_mqa",
         # the chunked GDN prefill (kernels/gdn_prefill.backend): CuTe on SM12x for the FP32 state, else Triton
-        "gdn_backend": current().gdn_prefill if current().gdn_prefill != "auto" else
-                       "triton" if ex.ssm_format.quantized or current().stable_numerics else "cute",
+        "gdn_backend": "gdp" if served.recurrence == "gdp" else (
+            current().gdn_prefill if current().gdn_prefill != "auto" else
+            "triton" if ex.ssm_format.quantized or current().stable_numerics else "cute"
+        ),
         "kv_cache_dtype": "float8_e4m3fn",
         "mamba_ssm_dtype": "float32" if ex.ssm_format.kind == "fp32" else ex.ssm_format.describe(),
         "traces": {"dir": str(sink.directory), "max_mib": traces_max_mib} if sink is not None else None,

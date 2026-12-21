@@ -88,6 +88,9 @@ def test_each_target_builds_what_its_settings_use():
         cfg = EngineConfig.from_env({k: str(v) for k, v in env.items()})
         return {f"{f.__module__}.{f.__qualname__}" for f in builds.needed(targets.get(target), cfg)}
     assert names("inkling") == {"hibana.kernels.inkling._module"}
+    assert names("inkling", HIBANA_INKLING_TRUNK="nf12") == {"hibana.kernels.inkling._module", "hibana.kernels.nf12._module"}
+    assert "hibana.kernels.nf12._module" in names("nemochonk", HIBANA_NEMOCHONK_TRUNK="nf12")
+    assert "hibana.kernels.inkling._module" not in names("nemochonk", HIBANA_NEMOCHONK_TRUNK="nf12")
     assert "hibana.kernels.w3._module" in names("inkling", HIBANA_W3_DECODE=1)
     assert "hibana.kernels.kv_copy.module" in names("qwen38", HIBANA_SSD=1)
     assert "hibana.kernels.kv_copy.module" not in names("qwen38")

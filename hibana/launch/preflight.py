@@ -33,10 +33,17 @@ def meminfo() -> dict[str, int]:
     return out
 
 
-def check_host(floor_kib: int | None = None) -> dict[str, str]:
-    """One NVIDIA GB10 (SM 12.1) or Jetson AGX Thor (SM 11.0), driver 580+, about 128 GB unified memory, and the load's 24 GiB available above
-    the host floor (`floor_kib`, default `guard.floor_kib()`: 30 GiB in all at the default 6 GiB floor)."""
-    need = LOAD_PEAK_KIB + (guard.floor_kib() if floor_kib is None else floor_kib)
+def load_peak_kib(target: str) -> int:
+    """The MemAvailable a target's streaming load takes, in KiB: NemoChonk's own peak, `LOAD_PEAK_KIB` for the rest."""
+    if target == "nemochonk":
+        return model_config(target).WEIGHT_LOAD_PEAK_BYTES // 1024
+    return LOAD_PEAK_KIB
+
+
+def check_host(floor_kib: int | None = None, peak_kib: int | None = None) -> dict[str, str]:
+    """One NVIDIA GB10 (SM 12.1) or Jetson AGX Thor (SM 11.0), driver 580+, about 128 GB unified memory, and the target's load headroom above
+    the host floor (`floor_kib`, default `guard.floor_kib()`)."""
+    need = (LOAD_PEAK_KIB if peak_kib is None else peak_kib) + (guard.floor_kib() if floor_kib is None else floor_kib)
     if platform.machine() != "aarch64":
         raise PreflightError("host architecture must be aarch64 (a DGX Spark or Jetson AGX Thor)")
     if shutil.which("nvidia-smi") is None:
@@ -55,21 +62,28 @@ def check_host(floor_kib: int | None = None) -> dict[str, str]:
     if int(driver.split(".")[0]) < 580:
         raise PreflightError("NVIDIA driver must be 580 or newer")
     mem = meminfo()
-    if mem["MemTotal"] < 120_000_000:
-        raise PreflightError("at least 120 GB host memory is required")
+    if mem["MemTotal"] < 110_000_000:
+        raise PreflightError("at least 110 GB host memory is required")
     if mem["MemAvailable"] < need:
         raise PreflightError(f"at least {need // 2**20} GiB must be available before the model loads (have {mem['MemAvailable'] // 2**20} GiB); "
                              "something else is using the memory")
-    if not Path("/usr/local/cuda/bin/nvcc").is_file():
-        raise PreflightError("the CUDA 13 toolkit is missing from /usr/local/cuda (DGX OS and JetPack ship it): the kernels compile on first use")
+    cuda_home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
+    if not (Path(cuda_home) / "bin" / "nvcc").is_file():
+        raise PreflightError(f"the CUDA 13 toolkit is missing from {cuda_home} (DGX OS and JetPack ship it): the kernels compile on first use")
     return {"gpu": f"{name} (SM {cc}), driver {driver}",
             "memory": f"{mem['MemTotal'] // 2**20} GiB total, {mem['MemAvailable'] // 2**20} GiB available"}
 
 
 def snapshot_dir(cache: Path, repo: str, revision: str) -> Path | None:
-    """The complete pinned snapshot (config.json and every weight file its index names) under cache or cache/hub."""
+    """The complete pinned snapshot (HF `config.json` or Mistral `params.json` + `tekken.json`) under cache or cache/hub."""
     for root in (cache, cache / "hub"):
         d = root / f"models--{repo.replace('/', '--')}" / "snapshots" / revision
+        if (d / "params.json").is_file() and (d / "tekken.json").is_file():
+            index = d / "consolidated.safetensors.index.json"
+            if index.is_file():
+                files = set(json.loads(index.read_text())["weight_map"].values())
+                if all((d / f).is_file() for f in files):
+                    return d
         index = d / "model.safetensors.index.json"
         files = set(json.loads(index.read_text())["weight_map"].values()) if index.is_file() else {"model.safetensors"}
         if (d / "config.json").is_file() and all((d / f).is_file() for f in files):
@@ -131,7 +145,9 @@ def ensure_w3(s: Settings, log=print, fetch: bool = True) -> Path | None:
     if chosen != "auto":
         path = Path(chosen).expanduser().resolve()
         if not (path / "manifest.json").is_file():
-            raise PreflightError(f"HIBANA_W3_CHECKPOINT={chosen} needs a completed manifest.json")
+            from hibana.target import get as get_target
+            hint = f" (or download the published 3-bit copy with `hibana fetch {s.target} --w3-only`)" if get_target(s.target).w3_repo else ""
+            raise PreflightError(f"HIBANA_W3_CHECKPOINT={chosen} needs a completed manifest.json{hint}")
         return path
     current = s.w3_root / f"{s.target}-current"
     from hibana.target import get as get_target
@@ -147,9 +163,12 @@ def ensure_w3(s: Settings, log=print, fetch: bool = True) -> Path | None:
         return current.resolve()
     if TARGET_SETTINGS[s.target].get("w3_required"):
         fallback = TARGET_SETTINGS[s.target].get("w3_fallback")
-        raise PreflightError(f"{s.profile} serves {s.target}'s calibrated 3-bit copies and none is available: fetch them "
-                             f"(python -m hibana.weights.w3_checkpoint fetch --target {s.target} --root {s.w3_root}), set "
-                             "HIBANA_W3_CHECKPOINT, " + (f"serve --exact, or set {fallback}" if fallback else "or serve --exact"))
+        raise PreflightError(
+            f"{s.profile} serves {s.target}'s calibrated 3-bit copies and none is available: download them with "
+            f"`hibana fetch {s.target} --w3-only` "
+            f"(or `python -m hibana.weights.w3_checkpoint fetch --target {s.target} --root {s.w3_root}`), "
+            "set HIBANA_W3_CHECKPOINT, " + (f"serve --exact, or set {fallback}" if fallback else "or serve --exact")
+        )
     missing = TARGET_SETTINGS[s.target].get("w3_missing")
     if missing:
         s.warnings.append(f"no calibrated 3-bit checkpoint: {missing.format(profile=s.profile)}; calibrate with "

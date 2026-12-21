@@ -29,7 +29,7 @@ When `HIBANA_MODEL_ALIAS` is set, chat and text completion responses report the 
 | `messages` | Nonempty conversation rendered with the pinned snapshot template; `image_url` parts on a target serving images ([images](#images)). Earlier assistant turns' `reasoning_content` is rendered on every target (Nemotron's template variable `truncate_history_thinking` defaults to false here; `chat_template_kwargs` can set it), so a new user turn appends to the cached prompt instead of changing it |
 | `stream` | Server-sent events ending with `[DONE]` |
 | `max_tokens` / `max_completion_tokens` | Requested output budget |
-| `temperature`, `top_p`, `top_k`, `seed` | Validated sampling parameters. An omitted `temperature` is OpenAI's 1.0 (with Hibana's defaults top_p 0.95 and top_k 20, kept because the fused sampled verify needs a top_k; not every model's generation config sets them); send `temperature: 0` for greedy. OpenCode sends no sampling fields, and greedy thinking looped until `max_tokens` in its runs. `/v1/completions` and `/generate` keep greedy as their default |
+| `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Validated sampling parameters. An omitted `temperature` is OpenAI's 1.0 (with Hibana's defaults top_p 0.95, top_k 20, and min_p 0, kept because the fused sampled verify needs a top_k; not every model's generation config sets them; `min_p` in `[0, 1]` drops tokens with probability below `min_p * max_p`); send `temperature: 0` for greedy. OpenCode sends no sampling fields, and greedy thinking looped until `max_tokens` in its runs. `/v1/completions` and `/generate` keep greedy as their default |
 | `stop` | A nonempty string or list of nonempty stop strings |
 | `n` | 1 to 16 choices (non-streaming). The prompt is prefilled once by a one-token primer and published to the prefix cache; the n samples resume at its last chunk end (at most 64 tokens re-prefilled each) and decode side by side, up to the batch size at a time. With a `seed`, choice i uses seed + i; use a temperature above 0 for distinct choices |
 | `chat_template_kwargs.enable_thinking` | True or false sets thinking on or off, over any effort level. Omitted, the effort decides (below), and with no effort thinking is on |
@@ -116,8 +116,8 @@ engine.
 
 ## Images
 
-Nemotron Super serves its checkpoint's vision encoder (`HIBANA_VISION`, on by default), and the 27B and
-Flash-Next theirs with `HIBANA_VISION=1` (below); `/get_server_info` reports `vision`. A chat message's content can
+Nemotron Super serves its checkpoint's vision encoder (`HIBANA_VISION`, on by default), and the 27B,
+Flash-Next, Qwen4 and NemoChonk theirs with `HIBANA_VISION=1` (below); `/get_server_info` reports `vision`. A chat message's content can
 then hold images: OpenAI `image_url` parts (or `input_image`) with a `data:` URL, and on Messages `image` blocks with a
 base64 source, in user turns and in `tool_result` content (an agent's screenshot is read, not replaced by a note). The
 server fetches nothing. Images decode as vLLM decodes them, pixel for pixel: Pillow's raster formats on vLLM's
@@ -156,6 +156,9 @@ cached prefix crosses a change).
 
 With thinking off the models sometimes still reason about an image and end it with `</think>`; as NVIDIA's reasoning
 parser does, everything is then content.
+
+NemoChonk serves its checkpoint's Pixtral vision encoder with `HIBANA_VISION=1` (off by default; `patch = 14`,
+`spatial_merge = 2`, `max_image_size = 1540`, row-break tokens; [NemoChonk](nemochonk.md#tokenizer-chat-format-and-vision)).
 
 ## Anthropic Messages
 

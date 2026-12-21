@@ -20,8 +20,9 @@ def engine_runtime_env() -> dict[str, str]:
     kernel builds (nvcc, and this environment's ninja)."""
     venv_bin = str(Path(sys.executable).parent)
     path = os.environ.get("PATH", "/usr/bin:/bin")
+    cuda_home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
     return {"HF_HUB_OFFLINE": "1", "TOKENIZERS_PARALLELISM": "false", "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-            "CUDA_HOME": os.environ.get("CUDA_HOME", "/usr/local/cuda"), "PATH": f"{venv_bin}:/usr/local/cuda/bin:{path}"}
+            "CUDA_HOME": cuda_home, "PATH": f"{venv_bin}:{cuda_home}/bin:{path}"}
 
 
 def install_env(env: dict[str, str]) -> None:
@@ -54,7 +55,7 @@ def settings_for(args, **kw) -> Settings:
 def serve(args) -> int:
     if not args.target and not (os.environ.get("HIBANA_TARGET") or read_config_file(config_file()).get("HIBANA_TARGET")):
         # serving takes the GPU and may start a download of 26-135 GB: only on a model someone named
-        sys.exit("hibana serve: name a model: 27b, flashnext, nemotron, inkling or qwen4 (or set HIBANA_TARGET)")
+        sys.exit("hibana serve: name a model: 27b, flashnext, nemotron, inkling, qwen4 or nemochonk (or set HIBANA_TARGET)")
     try:
         s = settings_for(args, traces=args.traces, tp=args.tp)
     except ValueError as exc:
@@ -64,7 +65,7 @@ def serve(args) -> int:
     if args.detach:
         argv = [a for a in sys.argv[1:] if a not in ("--detach", "-d")]
         try:
-            preflight.check_host(guard.floor_kib(s.values))
+            preflight.check_host(guard.floor_kib(s.values), peak_kib=preflight.load_peak_kib(s.target))
             preflight.ensure_snapshots(s)  # downloads show here, not in the service's log
             preflight.ensure_w3(s)
             service.start(s.service, [*argv, "--no-fetch"], s.log_file(), f"Hibana {s.target}")
@@ -75,7 +76,7 @@ def serve(args) -> int:
     if ctl.server_info(str(s.port)) is not None:
         sys.exit(f"hibana serve: something already serves {s.url} (hibana stop, or stop the server in its terminal)")
     try:
-        host = preflight.check_host(guard.floor_kib(s.values))
+        host = preflight.check_host(guard.floor_kib(s.values), peak_kib=preflight.load_peak_kib(s.target))
         missing = preflight.ensure_snapshots(s, fetch=not args.no_fetch)
         if missing:
             raise preflight.PreflightError(f"missing from the model cache: {', '.join(missing)}")
@@ -101,6 +102,35 @@ def serve(args) -> int:
     from hibana.cli import engine_parser, run_engine
     parser = engine_parser()
     return run_engine(parser.parse_args(s.engine_args()), parser)
+
+
+def fetch(args) -> int:
+    """Download the pinned model snapshots and/or calibrated 3-bit copy without starting a server."""
+    if not args.target and not (os.environ.get("HIBANA_TARGET") or read_config_file(config_file()).get("HIBANA_TARGET")):
+        sys.exit("hibana fetch: name a model: 27b, flashnext, nemotron, inkling, qwen4 or nemochonk (or set HIBANA_TARGET)")
+    overrides = {"HIBANA_W3_DECODE": "1"} if args.w3_only else {}
+    try:
+        s = resolve(getattr(args, "target", None), getattr(args, "profile", None), overrides)
+    except ValueError as exc:
+        sys.exit(f"hibana fetch: {exc}")
+    if args.w3_only:
+        from hibana.target import get as get_target
+        if not get_target(s.target).w3_repo:
+            sys.exit(f"hibana fetch: {s.target} has no published 3-bit checkpoint (docs/w3-calibration.md)")
+    try:
+        if not args.w3_only:
+            preflight.ensure_snapshots(s)
+        w3 = preflight.ensure_w3(s)
+    except preflight.PreflightError as exc:
+        sys.exit(f"hibana fetch: {exc}")
+    if args.w3_only and w3 is None:
+        sys.exit(f"hibana fetch: could not fetch 3-bit checkpoint for {s.target}")
+    if not args.w3_only:
+        print(f"{s.target}: model snapshots ready in {s.model_cache}")
+    print(f"{s.target}: 3-bit copies {'on (' + str(w3) + ')' if w3 else 'off'}")
+    for w in s.warnings:
+        print(f"  WARNING: {w}")
+    return 0
 
 
 def stop(args) -> int:
