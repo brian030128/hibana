@@ -140,20 +140,20 @@ def test_serve_needs_a_named_model(home, monkeypatch):
     started = []
     monkeypatch.setattr(run.guard, "start_thread", lambda **kw: None)
     monkeypatch.setattr(cli, "run_engine", lambda args, parser: started.append(os.environ["HIBANA_TARGET"]) or 0)
-    with pytest.raises(SystemExit, match="name a model: 27b, flashnext, nemotron, bolt, inkling, qwen4, nemochonk or muse"):
+    with pytest.raises(SystemExit, match="name a model: 27b, flashnext, nemotron, inkling, qwen4, nemochonk or muse"):
         cli.main(["serve"])
     assert started == []
-    (home / "none.env").write_text("HIBANA_TARGET=bolt\n")
-    assert cli.main(["serve"]) == 0 and started == ["bolt"]
-    os.environ["HIBANA_TARGET"] = "flashnext"  # not monkeypatch: it would restore the bolt serve installed, after `home`
+    (home / "none.env").write_text("HIBANA_TARGET=inkling\n")
+    assert cli.main(["serve"]) == 0 and started == ["inkling"]
+    os.environ["HIBANA_TARGET"] = "flashnext"  # not monkeypatch: it would restore the inkling serve installed, after `home`
     assert cli.main(["serve"]) == 0 and started[-1] == "flashnext"
 
 
 def test_nothing_serving_names_every_target(home, capsys):
-    with pytest.raises(SystemExit, match="hibana serve 27b, flashnext, nemotron, bolt, inkling, qwen4, nemochonk or muse first"):
+    with pytest.raises(SystemExit, match="hibana serve 27b, flashnext, nemotron, inkling, qwen4, nemochonk or muse first"):
         cli.main(["chat"])
     assert run.status(cli.build_parser().parse_args(["status"])) == 0
-    assert "hibana serve 27b, flashnext, nemotron, bolt, inkling, qwen4, nemochonk or muse" in capsys.readouterr().out
+    assert "hibana serve 27b, flashnext, nemotron, inkling, qwen4, nemochonk or muse" in capsys.readouterr().out
 
 
 def test_serve_refuses_a_busy_port_and_bad_settings(home, monkeypatch):
@@ -198,7 +198,7 @@ def test_service_start_composes_systemd_run(home, monkeypatch, tmp_path):
 def test_stop_status_and_logs_follow_what_is_serving(home, monkeypatch, capsys):
     stopped = []
     monkeypatch.setattr(service, "stop", lambda unit: stopped.append(unit) or unit == "hibana-flashnext")
-    assert cli.main(["stop"]) == 0 and stopped == ["hibana-qwen38", "hibana-flashnext", "hibana-nemotron", "hibana-bolt", "hibana-inkling", "hibana-qwen4", "hibana-nemochonk", "hibana-muse"]
+    assert cli.main(["stop"]) == 0 and stopped == ["hibana-qwen38", "hibana-flashnext", "hibana-nemotron", "hibana-inkling", "hibana-qwen4", "hibana-nemochonk", "hibana-muse"]
     assert "stopped hibana-flashnext" in capsys.readouterr().out
     monkeypatch.setattr(ctl, "server_info", lambda port: {"config": {"profile": "fast"}, "tp_size": 1, "context_length": 262144,
                                                            "max_running_requests": 4} if port == "30004" else None)
@@ -344,7 +344,7 @@ def test_fetch_pre_downloads_snapshots_and_3bit_copy(home, monkeypatch, capsys):
     assert calls == [("snap", "nemochonk", True), ("w3", "nemochonk", "0", True)]
 
     with pytest.raises(SystemExit, match="no published 3-bit checkpoint"):
-        cli.main(["fetch", "bolt", "--w3-only"])
+        cli.main(["fetch", "qwen4", "--w3-only"])
 
 
 def test_engine_and_serve_fail_with_download_hint_when_nemochonk_3bit_missing(tmp_path, monkeypatch):

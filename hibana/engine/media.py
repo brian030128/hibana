@@ -1,5 +1,5 @@
 """Images in a prompt, for targets with a vision encoder (`model.vision`: engine/contracts.VisionEncoder; Nemotron
-Super and Bolt: model/nemotron/vision.py).
+Super: model/nemotron/vision.py).
 
 The API expands each image into the encoder's placeholder tokens and gives them ids the vocabulary does not have:
 negative int32s drawn from the image's content (`placeholder_ids`). The prompt the engine stores, caches and

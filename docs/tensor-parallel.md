@@ -1,4 +1,4 @@
-# Tensor parallel: the 27B, Flash-Next, Qwen4, Nemotron and Bolt on 2 or 4 Sparks
+# Tensor parallel: the 27B, Flash-Next, Qwen4 and Nemotron on 2 or 4 Sparks
 
 ```bash
 uv run hibana serve 27b --tp 2         # rank 0 here (http://127.0.0.1:30001), rank 1 on the peer; --exact, --throughput
@@ -7,7 +7,6 @@ uv run hibana serve flashnext --tp 4   # four Sparks (HIBANA_TP_PEERS="host1,hos
 uv run hibana serve 27b --tp 4         # 27B on four Sparks the same way
 uv run hibana serve qwen4 --tp 4       # Qwen4 the same way (its DFlash2 drafter in exact and fast, MTP in throughput)
 uv run hibana serve nemotron --tp 4    # Nemotron Super in fast or throughput (its 3-bit experts split by expert)
-uv run hibana serve bolt --tp 4        # Bolt in every profile
 uv run hibana status                   # chat, launch and verify work as on one Spark; --detach and stop too
 uv run hibana dev tp-comm --tp 4       # the RDMA all-reduce/all-gather against NCCL across 2 or 4 Sparks (--tp 2 default)
 uv run hibana dev tp-draft-head --tp 4 # the vocabulary-parallel draft head against the whole-vocabulary one
@@ -173,24 +172,10 @@ against 101 tok/s for one request, 324 against 167 for four; 90.9% against 88.8%
 
 `exact` serves on one Spark: its NVFP4 experts (the small-call kernel and b12x) are not split.
 
-## Bolt
-
-Bolt shares Nemotron's Mamba and attention blocks and splits them the same way; its packed projections
-(`model/bolt/linear.py`) shard by rows and by whole 32- or 256-value blocks along K (Q8_0, IQ2_XXS), NVFP4 as
-ModelOpt's. Each Puzzle MoE block keeps its own experts' range on each rank (every block's count, 240 to 496, divides
-by four); a routed pair naming another rank's expert goes to this rank's first expert at weight 0, so its IQ2 expert
-kernels (b12x, fp8) run unchanged on the local experts. The shared expert splits in whole 256-column IQ2 blocks
-(1536, 1280, 1280, 1280 of 5376 at TP=4). The router and latent projections stay whole; one all-reduce per block.
-The lm_head is vocabulary-parallel, and the LiLiCorr drafter's low-bit head copy holds a rank's rows, all-gathered.
-
-Four Sparks against one (`fast`, greedy, 512 tokens; 4-task quick suite, 80 items each, paired): 154 against 95
-tok/s for one request, 261 against 171 for four; 90.0% against 88.1% (p 0.29). A seeded sampled request does not
-always repeat itself, on one Spark as on four (b12x's MoE is nondeterministic).
-
 ## Limits
 
 - The 27B with DFlash2, not MTP; Flash-Next with MTP (its DFlash2 serves on one Spark); Qwen4 with either;
-  Nemotron in `fast` and `throughput` (its `exact` serves on one Spark); Bolt in every profile; Inkling on one
+  Nemotron in `fast` and `throughput` (its `exact` serves on one Spark); Inkling on one
   Spark. A reduced
   draft vocabulary (`HIBANA_DRAFT_VOCAB`) is not served tensor-parallel.
 - A `--draft DIR` checkpoint is copied to the peer at the same path before the pair starts.

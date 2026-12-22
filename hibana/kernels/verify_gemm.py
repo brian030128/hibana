@@ -9,6 +9,8 @@ is cached before CUDA graph capture by the normal executor warmup.
 
 import torch
 
+from hibana.hardware.gb10 import sm120
+
 
 def is_attention_qkv(m: int, n: int, k: int) -> bool:
     return (m, n, k) == (16, 14336, 5120)
@@ -19,9 +21,10 @@ def is_attention_qkv(m: int, n: int, k: int) -> bool:
 MLP = {(34816, 5120): (16, 16, 128), (5120, 17408): (16, 16, 128), (39936, 6656): (1, 128, 64), (6656, 19968): (1, 128, 64)}
 
 
-def is_mlp(m: int, n: int, k: int) -> bool:
+def is_mlp(m: int, n: int, k: int, device: torch.device | None = None) -> bool:
+    """The FP4 path is FlashInfer's SM120 b12x kernel: GB10 only (`device` None: the shape alone)."""
     low, high, _ = MLP.get((n, k), (1, 0, 0))
-    return low <= m <= high
+    return low <= m <= high and (device is None or sm120(device.index))
 
 
 _compiled = {}

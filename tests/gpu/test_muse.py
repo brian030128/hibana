@@ -51,6 +51,25 @@ def free(ex) -> tuple[int, int, int, int]:
     return (ex.kv_pool.free_count, ex.kv_pool.sliding.free_count, ex.state_pool.free_count, len(ex.spec.proposer.free_slots))
 
 
+@pytest.mark.parametrize("rows", [1, 16, 17, 65, 1100])  # each tile, and an input split into pieces
+def test_packed_linear_matches_the_dequantized_product(rows):
+    from hibana.model.muse.linear import PackedLinear
+    from hibana.weights.modelopt import unpack_fp4
+    gen = torch.Generator(device="cuda").manual_seed(rows)
+    n, k = (192, 64), 6656  # two projections stacked, padded to a multiple of 128 rows
+    tensors = {"b.weight_scale_2": torch.tensor(0.01), "a.weight_scale_2": torch.tensor(0.01)}
+    for name, out in zip("ab", n):
+        tensors[f"{name}.weight"] = torch.randint(0, 256, (out + 8, k // 2), dtype=torch.uint8, generator=gen, device="cuda")
+        tensors[f"{name}.weight_scale"] = (torch.rand(out + 8, k // 16, generator=gen, device="cuda") * 0.9 + 0.1).to(torch.float8_e4m3fn)
+    lin = PackedLinear.load(tensors, ("a", "b"), "cuda")
+    x = torch.randn(rows, k, generator=gen, device="cuda").bfloat16()
+    want = x.double() @ torch.cat([unpack_fp4(tensors[f"{p}.weight"], tensors[f"{p}.weight_scale"]) for p in "ab"]).double().T * 0.01
+    out = lin(x)
+    assert out.shape == (rows, 384) and not out[:, want.shape[1]:].any()
+    assert (out[:, :want.shape[1]].double() - want).norm() / want.norm() < 3e-3  # BF16's rounding is 1.7e-3
+    assert torch.equal(out[-1:], lin(x[-1:]))  # a row's bits do not depend on its company
+
+
 @pytest.mark.parametrize("rows", [1, 16, 2048])
 def test_kernels_match_pytorch(rows):
     from hibana.kernels.muse import gated, sandwich

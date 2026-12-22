@@ -9,7 +9,7 @@ takes 0.9 GiB, which the pool plan would count as gone beside the first-use allo
 a child in its own session finishes its build when the server is stopped, where a killed build leaves the lock behind.
 So a server (or a tool calling `target.load_model`) that exits before `wait` leaves its children to finish their builds
 in the background: the next start finds them built. A child compiles for the server's own HIBANA_CUDA_ARCH, which it
-is given whatever its environment says (the build directory is keyed by the sources alone).
+is given whatever its environment says (the build directory is keyed by the sources and arch).
 """
 from __future__ import annotations
 
@@ -28,15 +28,16 @@ def load_cuda_extension(prefix: str, src: Path, *, extra_cuda_cflags: list[str] 
     """Build (or load cached) JIT CUDA extension keyed by SHA-256 of `src`, arch, and `extra_cuda_cflags`."""
     from torch.utils.cpp_extension import load
 
-    from hibana.engine.config import current
+    from hibana.hardware.gb10 import build_tag
 
-    arch = os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
+    tag = build_tag()
+    arch = os.environ["TORCH_CUDA_ARCH_LIST"]
     cflags = extra_cuda_cflags if extra_cuda_cflags is not None else ["-O3", "--use_fast_math"]
     h = hashlib.sha256(src.read_bytes())
     h.update(f"\0{arch}\0{' '.join(cflags)}".encode())
     revision = h.hexdigest()[:16]
     return load(
-        name=f"{prefix}_{revision}",
+        name=f"{prefix}_{revision}_{tag}",
         sources=[str(src)],
         extra_cuda_cflags=cflags,
         verbose=False,
@@ -46,7 +47,7 @@ def load_cuda_extension(prefix: str, src: Path, *, extra_cuda_cflags: list[str] 
 def needed(target, cfg, tp_size: int = 1) -> list:
     """The extension loaders serving `target` under `cfg` calls at its first uses. A loader missing here still builds
     at its first use, as before; one listed that the target never calls only costs its build."""
-    from hibana.kernels import (fp8_gemv_cuda, gdn_verify, inkling, iq2_moe, kv_copy, nemotron_moe, nf12, nvfp4_moe,
+    from hibana.kernels import (fp8_gemv_cuda, gdn_verify, inkling, kv_copy, nemotron_moe, nf12, nvfp4_moe,
                                 verify_attn_cuda, w3)
     spec = cfg.spec not in (None, "", "0")  # the server installs its resolved depth; None: a tool without speculation
     loaders = []
@@ -68,8 +69,6 @@ def needed(target, cfg, tp_size: int = 1) -> list:
     w3_experts = cfg.w3_decode and cfg.flashnext_experts == "w3" and target.name != "qwen4"
     if target.family == "flashnext" and tp_size == 1 and not w3_experts:
         loaders.append(nvfp4_moe._module)
-    if target.name == "bolt" and cfg.bolt_experts == "fp8":
-        loaders.append(iq2_moe._module)
     if target.family == "flashnext":
         from hibana.model.flashnext import ple
         if cfg.flashnext_trunk == "fp8":  # the FP8 trunk's decode and verify rows (`small_rows`), the MTP head's decode rows
@@ -97,14 +96,26 @@ def _build(loader, arch: str) -> None:
 def _child_env(arch: str) -> dict:
     """The server's environment with its own CUDA arch: the child's loader reads the arch from there."""
     env = dict(os.environ)
-    env.update(HIBANA_CUDA_ARCH=arch)
+    env.pop("TORCH_CUDA_ARCH_LIST", None)
+    env["HIBANA_CUDA_ARCH"] = arch
     return env
 
 
 def start(target, cfg, tp_size: int = 1) -> None:
     """Compile what `needed` lists, each in a child process, while the caller loads the weights."""
-    for loader in needed(target, cfg, tp_size):
-        thread = threading.Thread(target=_build, args=(loader, cfg.cuda_arch), name=f"build {loader.__module__}", daemon=True)
+    loaders = needed(target, cfg, tp_size)
+    if not loaders:
+        return
+    arch = cfg.cuda_arch
+    if not arch:
+        import torch
+        from hibana.hardware.gb10 import cuda_arch
+        arch = cuda_arch(torch.cuda.current_device())
+    if not arch.startswith("12."):  # SM120's block-scaled MMA, never called off it (`nvfp4_moe.supports`, Nemotron's small_rows)
+        from hibana.kernels import nemotron_moe, nvfp4_moe
+        loaders = [x for x in loaders if x not in (nemotron_moe._module, nvfp4_moe._module)]
+    for loader in loaders:
+        thread = threading.Thread(target=_build, args=(loader, arch), name=f"build {loader.__module__}", daemon=True)
         thread.start()
         _builds.append(thread)
 

@@ -122,7 +122,7 @@ class EngineConfig:
     max_batch: int = 4                        # HIBANA_MAX_BATCH: most requests decoded together, 1-128 (the throughput profile: 16)
     max_queued: int = 0                       # HIBANA_MAX_QUEUED: requests queued before HTTP 429, at least the profile's (0: the profile's)
     reasoning_effort: str = ""                # HIBANA_REASONING_EFFORT: none (thinking off) | minimal | low | medium | high | xhigh | max for chat and Messages requests that set neither thinking nor an effort ("": on, the template's default)
-    cuda_arch: str = "12.1a"                  # HIBANA_CUDA_ARCH for the JIT-built CUDA kernels
+    cuda_arch: str | None = None             # HIBANA_CUDA_ARCH for the JIT-built CUDA kernels; None: the GPU's (hardware.gb10.GPUS)
     tp_allreduce: str = "rdma"                # HIBANA_TP_ALLREDUCE: rdma (the one-shot/ring RDMA collective for tensor-parallel ranks) or nccl (every one on NCCL, as vLLM)
     # --- weights and numerics
     w3_decode: bool = False                   # HIBANA_W3_DECODE: 3-bit decode copies for calls of <= 128 rows (the 27B's layers and FP8 draft; Flash-Next's trunk <= 64; Inkling's experts at every call)
@@ -137,7 +137,6 @@ class EngineConfig:
     trunk_keep_bf16: str | None = None        # HIBANA_TRUNK_KEEP_BF16: regex of Flash-Next projections kept BF16
     inkling_trunk: str = "bf16"               # HIBANA_INKLING_TRUNK: bf16 (the checkpoint's) | nf12 (bf16, decode reads lossless 12-bit copies) | fp8 (attention projections and head at load) | w3 (fp8, decode on the 3-bit attention copies)
     flashnext_experts: str = "w3"             # HIBANA_FLASHNEXT_EXPERTS: w3 (the W3 checkpoint's 3-bit routed experts when it carries them) | nvfp4
-    bolt_experts: str = "b12x"                # HIBANA_BOLT_EXPERTS: b12x fused MoE (BF16 activations) | fp8 grouped native IQ2 | bf16 Triton weight-only
     nemochonk_lm_head: str = "bf16"           # HIBANA_NEMOCHONK_LM_HEAD: bf16 (exact FP32 logits) | fp8 (MXFP8) | w3 (MXFP8 prefill + 3-bit decode)
     nemochonk_trunk: str = "nf12"             # HIBANA_NEMOCHONK_TRUNK: nf12 (lossless 12-bit GDP decode/verify) | fp8 | bf16
     vision: bool = False                      # HIBANA_VISION: load the checkpoint's vision encoder for image input
@@ -197,8 +196,6 @@ class EngineConfig:
     moe_budget_per_request: int = 0           # the P of HIBANA_MOE_BUDGET=P:B
 
     def __post_init__(self) -> None:
-        if self.bolt_experts not in ("bf16", "fp8", "b12x"):
-            raise ValueError(f"HIBANA_BOLT_EXPERTS must be bf16, fp8 or b12x; got {self.bolt_experts!r}")
         if self.nemochonk_lm_head not in ("bf16", "fp8", "w3"):
             raise ValueError(f"HIBANA_NEMOCHONK_LM_HEAD must be bf16, fp8 or w3; got {self.nemochonk_lm_head!r}")
         if self.nemochonk_trunk not in ("bf16", "nf12", "fp8"):
@@ -241,7 +238,7 @@ class EngineConfig:
             max_batch=_int(e, "HIBANA_MAX_BATCH", 4),
             max_queued=_int(e, "HIBANA_MAX_QUEUED", 0),
             reasoning_effort=_str(e, "HIBANA_REASONING_EFFORT", "").lower(),
-            cuda_arch=_str(e, "HIBANA_CUDA_ARCH", "12.1a"),
+            cuda_arch=_str(e, "HIBANA_CUDA_ARCH"),
             tp_allreduce=_str(e, "HIBANA_TP_ALLREDUCE", "rdma"),
             w3_decode=_flag(e, "HIBANA_W3_DECODE"),
             w3_checkpoint=_str(e, "HIBANA_W3_CHECKPOINT"),
@@ -255,7 +252,6 @@ class EngineConfig:
             trunk_keep_bf16=_str(e, "HIBANA_TRUNK_KEEP_BF16"),
             inkling_trunk=_str(e, "HIBANA_INKLING_TRUNK", "bf16"),
             flashnext_experts=_str(e, "HIBANA_FLASHNEXT_EXPERTS", "w3"),
-            bolt_experts=_str(e, "HIBANA_BOLT_EXPERTS", "b12x"),
             nemochonk_lm_head=_str(e, "HIBANA_NEMOCHONK_LM_HEAD", "bf16"),
             nemochonk_trunk=_str(e, "HIBANA_NEMOCHONK_TRUNK", "nf12"),
             vision=_flag(e, "HIBANA_VISION"),

@@ -7,9 +7,7 @@ from __future__ import annotations
 import torch
 from safetensors import safe_open
 
-from hibana.engine.config import current
-from hibana.model.bolt.linear import PackedLinear, PlanRows, graph_rows, preparing_on_first_use
-from hibana.model.muse.config import PRODUCT_ROWS
+from hibana.model.muse.linear import PackedLinear
 from hibana.model.parallel_draft import ParallelDraftModel
 
 # the served name -> its projections, stacked when they share a tensor scale
@@ -17,7 +15,7 @@ FUSED = {"self_attn.kv": ("self_attn.k_proj", "self_attn.v_proj"), "mlp.gate_up"
 
 
 class _Tensors:
-    """`PackedLinear.fused`'s view of the open checkpoint."""
+    """`PackedLinear.load`'s view of the open checkpoint."""
 
     def __init__(self, source):
         self.get = lambda name: source.get_tensor(name).clone()
@@ -41,11 +39,7 @@ class MuseDraftModel(ParallelDraftModel):
             for out, members in groups.items():
                 gains = {float(source.get_tensor(m + ".weight_scale_2")) for m in members}
                 parts = [members] if len(gains) == 1 else [(m,) for m in members]
-                self.packed[out] = [PackedLinear.fused(_Tensors(source), part, self.device) for part in parts]
-        with preparing_on_first_use():
-            rows = graph_rows(current()) + tuple(range(1, 17))  # and the accepted rows' counts
-            for part in (part for parts in self.packed.values() for part in parts):
-                part.prepare(PlanRows(PRODUCT_ROWS.get(part.in_features, 512), rows))
+                self.packed[out] = [PackedLinear.load(_Tensors(source), part, self.device) for part in parts]
 
     @staticmethod
     def read_weights(snapshot, cfg):

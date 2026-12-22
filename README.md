@@ -100,24 +100,6 @@ uv run hibana serve nemotron            # http://127.0.0.1:30005
 </details>
 
 <details>
-<summary><h3><img src="https://cdn.jsdelivr.net/npm/@lobehub/icons-static-svg@1.102.0/icons/nvidia-color.svg" width="24" height="24" alt=""> Nemotron 3.5 Bolt</h3></summary>
-
-NVIDIA's 74B mixture-of-experts model (9B active), packed to 24 GB, that also reads images, on one Spark.
-
-```bash
-uv run hibana serve bolt                # http://127.0.0.1:30006
-```
-
-- **Download:** 25 GB
-- **Input:** text and images ([images](docs/api.md#images))
-- **Draft:** NVIDIA's companion LiLiCorr checkpoint, seven tokens at a time
-- **Checkpoints:** [nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB),
-  [LiLiCorr draft](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr)
-- **More:** [Nemotron Bolt](docs/bolt.md)
-
-</details>
-
-<details>
 <summary><h3><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/thinking-machines-dark.png"><img src="docs/assets/thinking-machines.png" height="24" alt=""></picture> Inkling 2 Mini</h3></summary>
 
 Thinking Machines' 26B looped mixture-of-experts model (3.4B active; the middle layers run three passes a token), on
@@ -196,7 +178,6 @@ Not sure which to pick? Side by side:
 | Qwen3.8-Flash-Next | 125B MoE | 186 GB | 1 or 2 | with `HIBANA_VISION=1` | `hibana serve flashnext` |
 | Qwen3.8-27B | 27B dense | 36 GB | 1 or 2 | with `HIBANA_VISION=1` | `hibana serve 27b` |
 | Nemotron 3.5 Super | 120B MoE, 12B active | 124 GB | 1 | yes | `hibana serve nemotron` |
-| Nemotron 3.5 Bolt | 74B MoE, 9B active | 25 GB | 1 | yes | `hibana serve bolt` |
 | Inkling 2 Mini | 26B looped MoE, 3.4B active | 20 GB | 1 | | `hibana serve inkling` |
 | Qwen4-35B-A3B | 35B MoE, 3B active | 47 GB | 1 | with `HIBANA_VISION=1` | `hibana serve qwen4` |
 | NemoChonk-Nano-95B-A7B-Preview | 95B MoE, 7B active | 99 GB | 1 | with `HIBANA_VISION=1` | `hibana serve nemochonk` |
@@ -204,9 +185,10 @@ Not sure which to pick? Side by side:
 ## Requirements
 
 - One NVIDIA GB10 (SM 12.1, a DGX Spark; two linked by their ConnectX ports for
-  [tensor parallel](docs/tensor-parallel.md)), `aarch64`, about 128 GB unified memory.
-- NVIDIA driver 580 or newer and the CUDA 13 toolkit in `/usr/local/cuda` (DGX OS ships it; the GB10 kernels compile
-  on first use, about 2.5 minutes once).
+  [tensor parallel](docs/tensor-parallel.md)), `aarch64`, about 128 GB unified memory. One Jetson AGX Thor (SM 11.0)
+  also serves, on one device ([Thor](docs/operations.md#jetson-agx-thor)).
+- NVIDIA driver 580 or newer and the CUDA 13 toolkit in `/usr/local/cuda` (DGX OS and JetPack 7 ship it; the kernels
+  compile on first use, about 2.5 minutes once on a GB10).
 - [uv](https://docs.astral.sh/uv/), which installs the tested Python 3.12.
 - Disk for the model (above), plus 10 GiB that the download check keeps spare
   ([operations](docs/operations.md#prerequisites)).
@@ -215,7 +197,7 @@ Not sure which to pick? Side by side:
 
 | | |
 |---|---|
-| `hibana serve <model>` | Serve a model in the foreground (`27b`, `flashnext`, `nemotron`, `bolt`, `inkling`, `qwen4`, `nemochonk`, `muse`) |
+| `hibana serve <model>` | Serve a model in the foreground (`27b`, `flashnext`, `nemotron`, `inkling`, `qwen4`, `nemochonk`, `muse`) |
 | `hibana fetch <model>` | Pre-download the pinned checkpoint and calibrated 3-bit copy without serving (`--w3-only` for just the 3-bit copy, `--exact` to skip it) |
 | `hibana serve <model> --detach` | The same as a background service; `hibana stop`, `hibana logs -f` |
 | `hibana serve <model> --exact` | The model's own outputs, for benchmarks (the default `fast` profile is faster and slightly lossy; also `--throughput`) |
@@ -234,7 +216,7 @@ For more details:
 - [Operations](docs/operations.md): settings, serving profiles and the SSD tier
 - [API](docs/api.md): endpoints, tool calls, images and constrained output
 - [Tensor parallel](docs/tensor-parallel.md): serving on two Sparks
-- Models: [Flash-Next](docs/flashnext.md), [Nemotron Super](docs/nemotron.md), [Nemotron Bolt](docs/bolt.md), [Inkling 2 Mini](docs/inkling.md), [Qwen4-35B-A3B](docs/qwen4.md), [NemoChonk](docs/nemochonk.md), [Muse Glimmer](docs/muse.md)
+- Models: [Flash-Next](docs/flashnext.md), [Nemotron Super](docs/nemotron.md), [Inkling 2 Mini](docs/inkling.md), [Qwen4-35B-A3B](docs/qwen4.md), [NemoChonk](docs/nemochonk.md), [Muse Glimmer](docs/muse.md)
 - [Evaluation](docs/evaluation.md): measuring quality and speed
 - [All documentation](docs/README.md) and [contributing](CONTRIBUTING.md)
 

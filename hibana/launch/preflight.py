@@ -13,6 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from hibana.hardware.gb10 import GPUS, supported
 from hibana.launch import guard
 from hibana.launch.settings import TARGET_SETTINGS, Settings, model_config, soft_gate
 
@@ -40,11 +41,11 @@ def load_peak_kib(target: str) -> int:
 
 
 def check_host(floor_kib: int | None = None, peak_kib: int | None = None) -> dict[str, str]:
-    """One NVIDIA GB10 (SM 12.1), driver 580+, about 128 GB unified memory, and the target's load headroom above
+    """One NVIDIA GB10 (SM 12.1) or Jetson AGX Thor (SM 11.0), driver 580+, about 128 GB unified memory, and the target's load headroom above
     the host floor (`floor_kib`, default `guard.floor_kib()`)."""
     need = (LOAD_PEAK_KIB if peak_kib is None else peak_kib) + (guard.floor_kib() if floor_kib is None else floor_kib)
     if platform.machine() != "aarch64":
-        raise PreflightError("host architecture must be aarch64 (a DGX Spark)")
+        raise PreflightError("host architecture must be aarch64 (a DGX Spark or Jetson AGX Thor)")
     if shutil.which("nvidia-smi") is None:
         raise PreflightError("nvidia-smi is not installed")
     rows = subprocess.run(["nvidia-smi", "--query-gpu=name,compute_cap,driver_version", "--format=csv,noheader,nounits"],
@@ -52,8 +53,12 @@ def check_host(floor_kib: int | None = None, peak_kib: int | None = None) -> dic
     if len(rows) != 1:
         raise PreflightError("exactly one NVIDIA GPU is required")
     name, cc, driver = (x.strip() for x in rows[0].split(","))
-    if name != "NVIDIA GB10" or cc != "12.1":
-        raise PreflightError(f"GPU must be NVIDIA GB10 SM 12.1 (found {name} {cc})")
+    try:
+        cap = tuple(map(int, cc.split(".")))
+    except ValueError:
+        cap = ()
+    if (name, cap) not in GPUS:
+        raise PreflightError(f"GPU must be {supported()} (found {name} {cc})")
     if int(driver.split(".")[0]) < 580:
         raise PreflightError("NVIDIA driver must be 580 or newer")
     mem = meminfo()
@@ -64,7 +69,7 @@ def check_host(floor_kib: int | None = None, peak_kib: int | None = None) -> dic
                              "something else is using the memory")
     cuda_home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
     if not (Path(cuda_home) / "bin" / "nvcc").is_file():
-        raise PreflightError(f"the CUDA 13 toolkit is missing from {cuda_home} (DGX OS ships it): the GB10 kernels compile on first use")
+        raise PreflightError(f"the CUDA 13 toolkit is missing from {cuda_home} (DGX OS and JetPack ship it): the kernels compile on first use")
     return {"gpu": f"{name} (SM {cc}), driver {driver}",
             "memory": f"{mem['MemTotal'] // 2**20} GiB total, {mem['MemAvailable'] // 2**20} GiB available"}
 
@@ -132,7 +137,7 @@ def ensure_w3(s: Settings, log=print, fetch: bool = True) -> Path | None:
 
     HIBANA_W3_CHECKPOINT=auto (the default) serves w3-checkpoints/<target>-current and keeps that link on the
     target's pinned published revision (weights/w3_checkpoint.fetch: a new pin downloads, a local calibration stays
-    with a note; Bolt publishes none, so its link names a local calibration). Without one the 27B serves nearest-rounded copies; Flash-Next and Nemotron refuse to start
+    with a note). Without one the 27B serves nearest-rounded copies; Flash-Next and Nemotron refuse to start
     (`w3_required`), Flash-Next naming HIBANA_W3_DECODE=0 for its FP8 trunk on purpose."""
     if s.get("HIBANA_W3_DECODE", "0") != "1":
         return None

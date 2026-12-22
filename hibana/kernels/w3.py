@@ -35,7 +35,6 @@ and load through `HIBANA_W3_CHECKPOINT` before graph capture.
 from __future__ import annotations
 
 import hashlib
-import os
 import struct
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -301,12 +300,12 @@ def dequantize(w3: W3Weight) -> torch.Tensor:
 def _module():
     from torch.utils.cpp_extension import load
 
-    from hibana.engine.config import current
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
+    from hibana.hardware.gb10 import build_tag
+    tag = build_tag()
     # Images can restore older source timestamps into a shared build cache.
     # Separate source revisions so Ninja cannot reuse another revision's object.
     revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:16]
-    return load(name=f"hibana_w3_gemm_{revision}", sources=[str(_SRC)], extra_cuda_cflags=["-O3", "--use_fast_math"], verbose=False)
+    return load(name=f"hibana_w3_gemm_{revision}_{tag}", sources=[str(_SRC)], extra_cuda_cflags=["-O3", "--use_fast_math"], verbose=False)
 
 
 _WORKSPACE: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}

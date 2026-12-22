@@ -199,10 +199,10 @@ def copy(weight: torch.Tensor, parts: tuple[int, ...] | None = None) -> Nf12 | N
 def _module():
     from torch.utils.cpp_extension import load
 
-    from hibana.engine.config import current
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
+    from hibana.hardware.gb10 import build_tag
+    tag = build_tag()
     revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:16]
-    return load(name=f"hibana_nf12_gemm_{revision}", sources=[str(_SRC)], extra_cuda_cflags=["-O3"], verbose=False)
+    return load(name=f"hibana_nf12_gemm_{revision}_{tag}", sources=[str(_SRC)], extra_cuda_cflags=["-O3"], verbose=False)
 
 
 def gemv_row_bytes() -> int:

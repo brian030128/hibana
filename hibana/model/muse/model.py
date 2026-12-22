@@ -17,10 +17,10 @@ from hibana.engine.contracts import ForwardResult
 from hibana.kernels.inkling_attention import window_indices
 from hibana.kernels.inkling_prefill import softcap
 from hibana.kernels.muse import sandwich
-from hibana.model.bolt.linear import PackedLinear, PlanRows, graph_rows, preparing_on_first_use
 from hibana.model.mlp import Mlp
 from hibana.model.muse import config as c
 from hibana.model.muse.attention import Attention, Layout, PrefillPlans
+from hibana.model.muse.linear import PackedLinear, compile_kernels
 from hibana.model.rope import PartialRotary
 from hibana.target import MUSE, Target
 from hibana.weights.modelopt import unpack_fp4
@@ -91,12 +91,9 @@ class Muse:
             if log and (i + 1) % 13 == 0:
                 log(f"  loaded {i + 1}/{c.NUM_LAYERS} layers ({time.perf_counter() - started:.0f}s)")
         self.final_norm = w.get(f"{c.PREFIX}.norm.weight").to(self.device).float()
-        self.lm_head = PackedLinear.fused(w, ["lm_head"], self.device)
+        self.lm_head = PackedLinear.load(w, ["lm_head"], self.device)
         w.close()
-        with preparing_on_first_use():  # b12x compiles on this (the loading) thread, not the engine's
-            for _, lin in self.linears():
-                if isinstance(lin, PackedLinear):
-                    lin.prepare(PlanRows(c.PRODUCT_ROWS[lin.in_features], graph_rows(cfg)))
+        compile_kernels()
         torch.cuda.synchronize()
         self._extras, self._plans = PrefillPages(), None
         self.stream_bytes = sum(lin.bytes for _, lin in self.linears())

@@ -3,14 +3,13 @@
     hibana serve 27b                 # Qwen3.8-27B on 127.0.0.1:30001, in the foreground (Ctrl-C stops it)
     hibana serve flashnext --detach  # Qwen3.8-Flash-Next on :30004 as a background service (hibana stop, hibana logs -f)
     hibana serve nemotron            # Nemotron-3.5-Super (120B-A12B, NVFP4) on :30005, one Spark
-    hibana serve bolt                # Nemotron-3.5-Bolt (74B-A9B, packed) on :30006, one Spark
     hibana serve inkling             # Inkling-2-Mini (26B-A3.4B, looped) on :30007, one Spark
     hibana serve qwen4               # Qwen4-35B-A3B on :30008, one Spark
     hibana serve nemochonk           # NemoChonk-Nano-95B on :30009, one Spark
     hibana serve muse                # Muse-Glimmer-1.5-30B on :30010, one Spark
     hibana fetch nemochonk           # pre-download model snapshot and 3-bit copy (--w3-only for just 3-bit)
     hibana serve 27b --tp 2          # tensor-parallel on two DGX Sparks
-    hibana serve bolt --dp 4         # a copy on each of four DGX Sparks behind one endpoint
+    hibana serve flashnext --dp 4    # a copy on each of four DGX Sparks behind one endpoint
     hibana chat                      # chat with whichever target is serving
     hibana launch claude             # Claude Code (or opencode, aider) set up for the serving target
     hibana status | stop | logs
@@ -34,19 +33,19 @@ from hibana.launch.settings import LEGACY_PREFIX, PROFILE_NAMES, TARGET_CHOICES,
 
 PROFILE_HELP = {"exact": "the target's own distribution: exact acceptance, no lossy weight copies (benchmarks)",
                 "fast": "the default: every measured speed option, lossy ones included (docs/operations.md#serving-profiles)",
-                "throughput": "fast with more requests at once (27B 16, Flash-Next 128, Nemotron Super 16, Inkling 64, NemoChonk 16; Bolt as fast) for evals and many agents"}
+                "throughput": "fast with more requests at once (27B 16, Flash-Next 128, Nemotron Super 16, Inkling 64, NemoChonk 16) for evals and many agents"}
 
 
 def add_engine_args(p: argparse.ArgumentParser) -> None:
     """`hibana engine`: the server itself, with every setting explicit (what `hibana serve` and the ranks run)."""
     p.add_argument("--target", default=None, help="pinned serving target (default: HIBANA_TARGET, else qwen38)")
     p.add_argument("--host", default=None, help="default: 127.0.0.1")
-    p.add_argument("--port", type=int, default=None, help="default: the target's, as `hibana serve` (27B 30001, Flash-Next 30004, Nemotron 30005, Bolt 30006, Inkling 30007, Qwen4 30008, NemoChonk 30009, Muse Glimmer 30010)")
-    p.add_argument("--proposer", choices=("mtp", "dflash2", "dspark"), default=None, help="default: the target's (27B, Bolt and Inkling dflash2; Flash-Next, Super and NemoChonk mtp)")
+    p.add_argument("--port", type=int, default=None, help="default: the target's, as `hibana serve` (27B 30001, Flash-Next 30004, Nemotron 30005, Inkling 30007, Qwen4 30008, NemoChonk 30009, Muse Glimmer 30010)")
+    p.add_argument("--proposer", choices=("mtp", "dflash2", "dspark"), default=None, help="default: the target's (27B and Inkling dflash2; Flash-Next, Super and NemoChonk mtp)")
     p.add_argument("--verify-state", choices=("snapshots", "reconstruct"), default=None, help="default: the target's (Inkling snapshots, else reconstruct)")
     p.add_argument("--draft-precision", choices=("bf16", "fp8"), default=None, help="parallel draft matrix precision (default: the target's)")
     p.add_argument("--spec", type=int, default=None, help="draft tokens per round (0 = off; default: HIBANA_SPEC, else the proposer's validated depth)")
-    p.add_argument("--draft", default=None, help="DFlash2/LiLiCorr checkpoint directory to serve instead of the pinned draft (default: HIBANA_DRAFT)")
+    p.add_argument("--draft", default=None, help="DFlash2 checkpoint directory to serve instead of the pinned draft (default: HIBANA_DRAFT)")
     p.add_argument("--traces", default=None, help="directory for opt-in request traces (default: HIBANA_TRACES; unset disables recording)")
     p.add_argument("--traces-max-mib", type=int, default=None, help="prune the oldest trace files above this size (default: HIBANA_TRACES_MAX_MIB or 32768)")
     p.add_argument("--context-length", type=int, default=None, help="largest prompt plus output per request, up to 262144 (default: HIBANA_MAX_CONTEXT, else 262144)")
@@ -147,12 +146,10 @@ def run_engine(args, parser) -> int:
         parser.error(f"--max-batch must be in [1, {MAX_BATCH}]")
     spec_depths = args.spec_depths if args.spec_depths is not None else cfg.spec_depths
     target = args.target or cfg.target
-    if target == "bolt" and args.spec and (args.proposer != "dflash2" or not 1 <= args.spec <= 7):
-        parser.error("Bolt has no in-checkpoint MTP; use LiLiCorr DFlash2 at depth 1..7, or --spec 0")
     if args.tp > 1:
         family = targets.get(target).family
         if family not in ("qwen38", "flashnext", "nemotron"):
-            parser.error("tensor parallel serves the 27B, Flash-Next, Qwen4, Nemotron and Bolt (Inkling serves on one Spark)")
+            parser.error("tensor parallel serves the 27B, Flash-Next, Qwen4 and Nemotron (Inkling serves on one Spark)")
         if family == "qwen38" and args.spec and args.proposer == "mtp":
             parser.error("the 27B serves tensor-parallel with DFlash2, not MTP")
         if target == "flashnext" and args.spec and args.proposer == "dflash2":
@@ -178,7 +175,7 @@ def engine_parser() -> argparse.ArgumentParser:
     return p
 
 
-def add_target(p: argparse.ArgumentParser, help: str = "27b, flashnext, nemotron (Super), bolt (Nemotron Bolt), inkling (Inkling-2-Mini), qwen4 (Qwen4-35B-A3B), nemochonk (NemoChonk-Nano-95B) or muse (Muse-Glimmer-1.5-30B)") -> None:
+def add_target(p: argparse.ArgumentParser, help: str = "27b, flashnext, nemotron (Super), inkling (Inkling-2-Mini), qwen4 (Qwen4-35B-A3B), nemochonk (NemoChonk-Nano-95B) or muse (Muse-Glimmer-1.5-30B)") -> None:
     p.add_argument("target", nargs="?", choices=TARGET_CHOICES, metavar="TARGET", help=help)
 
 
@@ -187,19 +184,19 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     p = sub.add_parser("serve", help="serve a model (in the foreground; --detach for a background service)")
-    add_target(p, "27b, flashnext, nemotron (Super), bolt (Nemotron Bolt), inkling (Inkling-2-Mini), qwen4 (Qwen4-35B-A3B), nemochonk (NemoChonk-Nano-95B) or muse (Muse-Glimmer-1.5-30B); default: HIBANA_TARGET")
+    add_target(p, "27b, flashnext, nemotron (Super), inkling (Inkling-2-Mini), qwen4 (Qwen4-35B-A3B), nemochonk (NemoChonk-Nano-95B) or muse (Muse-Glimmer-1.5-30B); default: HIBANA_TARGET")
     g = p.add_mutually_exclusive_group()
     for name in PROFILE_NAMES:
         g.add_argument(f"--{name}", dest="profile", action="store_const", const=name, help=PROFILE_HELP[name])
     p.add_argument("-d", "--detach", action="store_true", help="run as a user systemd service (hibana stop | status | logs)")
     p.add_argument("--tp", type=int, choices=(1, 2, 4), default=1, help="2 or 4: tensor-parallel on 2 or 4 DGX Sparks (docs/tensor-parallel.md)")
     p.add_argument("--dp", type=int, default=1, help="N: data parallel, a copy on each of N DGX Sparks behind one endpoint (docs/data-parallel.md)")
-    p.add_argument("--port", type=int, default=None, help="default: 30001 for the 27B, 30004 for Flash-Next, 30005 for Nemotron Super, 30006 for Bolt, 30007 for Inkling, 30008 for Qwen4, 30009 for NemoChonk, 30010 for Muse Glimmer")
+    p.add_argument("--port", type=int, default=None, help="default: 30001 for the 27B, 30004 for Flash-Next, 30005 for Nemotron Super, 30007 for Inkling, 30008 for Qwen4, 30009 for NemoChonk, 30010 for Muse Glimmer")
     p.add_argument("--host", default=None, help="default: 127.0.0.1")
     p.add_argument("--context-length", type=int, default=None, help="largest prompt plus output per request (default 262144)")
     p.add_argument("--max-batch", type=int, default=None, help="most requests decoded together, 1-128 (default: the profile's)")
     p.add_argument("--traces", action="store_true", help="record each request's token IDs and speculative rounds (HIBANA_TRACES, else $HIBANA_RESULTS/traces)")
-    p.add_argument("--draft", default=None, help="serve this DFlash2/LiLiCorr checkpoint directory instead of the publisher's draft")
+    p.add_argument("--draft", default=None, help="serve this DFlash2 checkpoint directory instead of the publisher's draft")
     p.add_argument("--proposer", choices=("mtp", "dflash2", "dspark"), default=None, help=argparse.SUPPRESS)
     p.add_argument("--spec", type=int, default=None, help=argparse.SUPPRESS)
     p.add_argument("--draft-precision", choices=("bf16", "fp8"), default=None, help=argparse.SUPPRESS)
@@ -209,7 +206,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-fetch", action="store_true", help=argparse.SUPPRESS)  # the detached child: the parent fetched
 
     p = sub.add_parser("fetch", help="download a model's pinned checkpoint and calibrated 3-bit copy without serving")
-    add_target(p, "27b, flashnext, nemotron (Super), bolt (Nemotron Bolt), inkling (Inkling-2-Mini), qwen4 (Qwen4-35B-A3B), nemochonk (NemoChonk-Nano-95B) or muse (Muse-Glimmer-1.5-30B); default: HIBANA_TARGET")
+    add_target(p, "27b, flashnext, nemotron (Super), inkling (Inkling-2-Mini), qwen4 (Qwen4-35B-A3B), nemochonk (NemoChonk-Nano-95B) or muse (Muse-Glimmer-1.5-30B); default: HIBANA_TARGET")
     fg = p.add_mutually_exclusive_group()
     for name in PROFILE_NAMES:
         fg.add_argument(f"--{name}", dest="profile", action="store_const", const=name, help=PROFILE_HELP[name])

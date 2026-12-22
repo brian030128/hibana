@@ -15,8 +15,8 @@ from hibana.kernels.attention_plan import AttentionGeometry, AttentionPlanner, h
 from hibana.kernels.inkling_attention import attention as window_attention
 from hibana.kernels.muse import gated
 from hibana.kernels.qk_norm_rope import norm_rope
-from hibana.model.bolt.linear import PackedLinear
 from hibana.model.muse import config as c
+from hibana.model.muse.linear import PackedLinear
 
 Q = c.NUM_ATTENTION_HEADS * c.HEAD_DIM
 KV = c.NUM_KV_HEADS * c.HEAD_DIM
@@ -74,7 +74,7 @@ class Attention:
     def __init__(self, w, prefix: str, index: int, device: torch.device, cos_sin: torch.Tensor):
         self.index, self.local = index, index in c.LOCAL_LAYERS
         # one product: the checkpoint's four projections share their tensor scale
-        self.qkvg = PackedLinear.fused(w, [f"{prefix}.{name}_proj" for name in ("q", "k", "v", "gate")], device)
+        self.qkvg = PackedLinear.load(w, [f"{prefix}.{name}_proj" for name in ("q", "k", "v", "gate")], device)
         self.o = PackedLinear.load(w, [f"{prefix}.o_proj"], device)
         self.cos_sin = cos_sin  # a full layer's: one row, the identity rotation
         self.unit = torch.zeros(c.HEAD_DIM, dtype=torch.bfloat16, device=device)  # the QK norms have no weight
