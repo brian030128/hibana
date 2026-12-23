@@ -70,6 +70,33 @@ def test_packed_linear_matches_the_dequantized_product(rows):
     assert torch.equal(out[-1:], lin(x[-1:]))  # a row's bits do not depend on its company
 
 
+@pytest.mark.parametrize("lengths", [(16, 4, 1, 8), (1, 1, 1), (5, 16, 2), (16,)])
+def test_packed_window_rows_match_each_row_alone(lengths):
+    """Adaptive verification's packed sequences: contexts within and past the window, and one key short of a block."""
+    from hibana.kernels.inkling_attention import attention
+    from hibana.model.muse.attention import SCALE, WINDOW_STEPS, PackedRows
+    gen = torch.Generator(device="cuda").manual_seed(len(lengths))
+    normal = lambda *shape: torch.randn(shape, generator=gen, device="cuda").bfloat16()  # noqa: E731
+    integers = lambda values: torch.tensor(values, dtype=torch.int32, device="cuda")  # noqa: E731
+    keys = [n + held for n, held in zip(lengths, (3000, 31, 2047, 0))]
+    offsets, indptr = (torch.nn.functional.pad(integers(x).cumsum(0), (1, 0)).int() for x in (lengths, keys))
+    seq = integers([i for i, n in enumerate(lengths) for _ in range(n)])
+    pos = integers([j for n in lengths for j in range(n)])
+    rows = PackedRows(offsets, seq, pos, indptr)
+    q, gate = normal(sum(lengths), c.NUM_ATTENTION_HEADS, c.HEAD_DIM), normal(sum(lengths), c.NUM_ATTENTION_HEADS * c.HEAD_DIM)
+    caches = tuple(normal(sum(keys), 1, c.NUM_KV_HEADS, c.HEAD_DIM) for _ in range(2))
+    indices = torch.randperm(sum(keys), generator=gen, device="cuda").int()
+
+    def run(q, starts, row_len, gate, steps):
+        none = torch.full(q.shape[:2], float("-inf"), device="cuda")
+        return attention(q, None, None, none, caches, starts, indices, row_len, c.SLIDING_WINDOW, SCALE, gate, 0, steps)
+    assert rows.rows.shape[0] == (sum(lengths) + (WINDOW_STEPS - 1) * len(lengths)) // WINDOW_STEPS * WINDOW_STEPS
+    packed = run(q[rows.rows], rows.program_starts, rows.program_len, gate[rows.rows], WINDOW_STEPS)[rows.cells]
+    alone = run(q, indptr[seq], rows.row_len, gate, 1)
+    assert rows.row_len.tolist() == [k - n + j + 1 for n, k in zip(lengths, keys) for j in range(n)]
+    assert (packed.float() - alone.float()).norm() / alone.float().norm() < 5e-3
+
+
 @pytest.mark.parametrize("rows", [1, 16, 2048])
 def test_kernels_match_pytorch(rows):
     from hibana.kernels.muse import gated, sandwich

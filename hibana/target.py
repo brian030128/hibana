@@ -565,6 +565,7 @@ def _muse() -> Target:
         template_defaults=(("bos_token", "<|begin_of_text|>"),),
         template_efforts=tuple(c.TEMPLATE_EFFORTS.items()),
         draft_pins=tuple((name, *pin) for name, pin in c.DRAFT_PINS.items()),
+        draft_calibration=tuple(c.DRAFT_CALIBRATION.items()),
         window_layer_ids=c.LOCAL_LAYERS, sliding_window=c.SLIDING_WINDOW, window_kv_bf16=True, score_scale=c.QK_SCALE,
     )
 

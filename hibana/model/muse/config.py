@@ -19,6 +19,9 @@ PREFIX = "model.language_model"
 
 # Meta's DFlash2 draft: five sliding-window layers in NVFP4 (BF16 activations), a block of 16
 DRAFT_PINS = {"dflash2": ("meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant", "29586efd3008f8df8f0c6fd573ec283e3cd85e43")}
+# The pinned draft's acceptance calibration, as in model/qwen38_config.py: 3,743 drafted positions of eight prompts, exact
+# greedy; AUC 0.88 on the seven prompts left out, predicting 0.70 where 0.68 were accepted.
+DRAFT_CALIBRATION = {"dflash2": (1.0076, -0.3771, -0.6422, -0.1749)}
 
 STOP_TOKEN_IDS = (200008, 200001)  # <|eot|>, <|end_of_text|>; <|eom|> ends a message, not the turn
 # The template's efforts are low, medium, high and xhigh (its default)

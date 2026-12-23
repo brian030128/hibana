@@ -431,7 +431,7 @@ def test_host_floor_setting(env, tmp_path):
 
 def test_adaptive_verification_for_dflash2_in_throughput(env):
     # the 27B's DFlash2 verifies what its drafts' scores pay for in `throughput`, on one Spark or two; `fast` and
-    # `exact` keep the fixed depth; Flash-Next keeps its depth tables and refuses the policy; MTP keeps its own
+    # `exact` keep the fixed depth; Muse's takes it on request only; Flash-Next keeps its depth tables and refuses the policy; MTP keeps its own
     for tp in (1, 2):
         assert launch.profile_defaults("throughput", "qwen38", tp=tp)["HIBANA_SPEC_POLICY"] == "budget"
         for profile in ("fast", "throughput"):
@@ -441,7 +441,9 @@ def test_adaptive_verification_for_dflash2_in_throughput(env):
         for profile in ("exact", "fast"):
             assert "HIBANA_SPEC_POLICY" not in launch.profile_defaults(profile, "qwen38", tp=tp)
     assert resolve(env, "27b", "throughput", overrides={"HIBANA_SPEC_POLICY": "fixed"}).get("HIBANA_SPEC_POLICY") == "fixed"
-    assert resolve(env, "27b", "fast", overrides={"HIBANA_SPEC_POLICY": "budget"}).get("HIBANA_SPEC_POLICY") == "budget"
+    assert "HIBANA_SPEC_POLICY" not in launch.profile_defaults("throughput", "muse")
+    for target in ("27b", "muse"):
+        assert resolve(env, target, "fast", overrides={"HIBANA_SPEC_POLICY": "budget"}).get("HIBANA_SPEC_POLICY") == "budget"
     with pytest.raises(ValueError, match="HIBANA_SPEC_POLICY=budget"):
         resolve(env, "flashnext", "fast", overrides={"HIBANA_PROPOSER": "dflash2", "HIBANA_SPEC_POLICY": "budget"})
     with pytest.raises(ValueError, match="HIBANA_SPEC_POLICY"):

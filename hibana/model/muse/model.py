@@ -19,7 +19,7 @@ from hibana.kernels.inkling_prefill import softcap
 from hibana.kernels.muse import sandwich
 from hibana.model.mlp import Mlp
 from hibana.model.muse import config as c
-from hibana.model.muse.attention import Attention, Layout, PrefillPlans
+from hibana.model.muse.attention import Attention, Layout, PackedRows, PrefillPlans
 from hibana.model.muse.linear import PackedLinear, compile_kernels
 from hibana.model.rope import PartialRotary
 from hibana.target import MUSE, Target
@@ -30,6 +30,7 @@ from hibana.weights.safetensors import SnapshotWeights
 class PrefillPages:
     """Each prefilling request's pages, its new rows' included, as the model's side inputs."""
     variants = ("dense",)
+    packs_rows = True  # a verification needs nothing beside its rows, so sequences of their own lengths pack
 
     def variant(self, seqs):
         return "dense"
@@ -140,6 +141,12 @@ class Muse:
         steps = 1 if decode else ctx.verify_steps
         indptr, row_len = wrapper._paged_kv_indptr_buf, (ctx.positions + 1).to(torch.int32)
         sliding = ctx.kv_pool.sliding
+        if ctx.verify_rows_seq is not None:
+            rows = PackedRows(ctx.cu_seqlens, ctx.verify_rows_seq, ctx.verify_rows_pos, indptr)
+            # a sequence's window runs from its first row's first key to its last row's: two rows stand for it
+            indices, _ = window_indices(indptr, wrapper._paged_kv_indices_buf, rows.ends, 2, sliding.map, sliding.window,
+                                        pages[ctx.cu_seqlens[:-1].repeat_interleave(2)])
+            return Layout(wrapper, None, (indptr, indices), pages=pages, window_pages=sliding.map_pages(pages), packed=rows)
         indices, window_pages = window_indices(indptr, wrapper._paged_kv_indices_buf, row_len, steps, sliding.map, sliding.window, pages)
         return Layout(wrapper, None, (indptr, indices), row_len, steps, pages, window_pages)
 

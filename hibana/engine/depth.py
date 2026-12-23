@@ -233,9 +233,9 @@ class RowBudget:
         return tokens
 
     def choose(self, requests) -> int:
-        """Before drafting: the depth to draft. A greedy batch drafts the whole block, scored and allotted after (one
-        forward costs about the same at any depth); a sampled one verifies one depth from past rounds. Idempotent: the
-        executor asks too (a depth of 0 would decode plainly; this policy never returns one)."""
+        """Before drafting: the depth to draft. A greedy batch drafts to the bucket's cap, scored and allotted
+        after; a sampled one verifies one depth from past rounds. Idempotent: the executor asks
+        too (a depth of 0 would decode plainly; this policy never returns one)."""
         self._round = None
         b = len(requests)
         bucket = graph_set.pick(self.sizes, b)

@@ -724,8 +724,8 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     _check(proposer != "mtp" or name != "inkling", "Inkling has no MTP head: HIBANA_PROPOSER=dspark or dflash2")
     _check(precision != "fp8" or (spec and proposer == "dflash2"), "FP8 draft precision requires enabled DFlash2 speculation")
     if values.get("HIBANA_SPEC_POLICY") == "budget":
-        _check(name == "qwen38" and spec and proposer == "dflash2",
-               "HIBANA_SPEC_POLICY=budget (adaptive verification) serves the 27B's DFlash2 with HIBANA_SPEC above 0; "
+        _check(name in ("qwen38", "muse") and spec and proposer == "dflash2",
+               "HIBANA_SPEC_POLICY=budget (adaptive verification) serves the 27B's and Muse Glimmer's DFlash2 with HIBANA_SPEC above 0; "
                "Flash-Next, Nemotron and MTP keep their depth tables (HIBANA_SPEC_POLICY=fixed)")
         _check(not any(d == "0" for d in re.findall(r":(\d+)", depths)),
                "HIBANA_SPEC_DEPTHS cannot name depth 0 (plain decode) under HIBANA_SPEC_POLICY=budget, which verifies "

@@ -77,9 +77,34 @@ embeddings before their norm and the outputs of the target layers it names, and 
 nor the softcap. `throughput` verifies 7 drafts from 8 requests on (`HIBANA_SPEC_DEPTHS=8:7,16:7`): past about 128 rows
 the products are bound by compute, so a deep tail costs more than it returns.
 
+[Adaptive verification](operations.md#adaptive-verification-dflash2) (`HIBANA_SPEC_POLICY=budget`) is available and off:
+up to 128 rows a verified row costs about 0.2 ms of an 80 to 90 ms forward, so verifying fewer saves little. In
+`throughput`, total tokens/s, one run each (greedy / T = 1):
+
+| Verification | 8 requests | 16 requests |
+|---|---|---|
+| Fixed, 7 drafts (the default) | 234.3 / 226.6 | 387.9 / 370.9 |
+| Adaptive, up to 7 | 226.5 / 222.2 | 391.4 / 358.6 |
+| Adaptive, up to 11 | 228.1 / 214.6 | 372.9 / 344.7 |
+
 Past its 2,048-token window the draft reads the pages the target attends to most (HiDraft,
 [operations](operations.md#settings)), ranked by the queries and keys of layer 27, the middle full layer. Its pages go to
 `draft-pages/` under this target's SSD directory although the SSD tier is off. `HIBANA_HIDRAFT=0` keeps the window.
+Greedy, up to 1,024 tokens a reply; tokens/s is a request's mean while it decodes, total counts the prefills too:
+
+| Prompts | Requests | Tokens a round, window -> pages | Tokens/s, window -> pages | Total tokens/s |
+|---|---|---|---|---|
+| RULER v2, 8K | 1 | 4.1 -> 8.6 | 56.6 -> 93.5 | 37.1 -> 64.5 |
+| RULER v2, 32K | 1 | 4.0 -> 6.4 | 51.1 -> 77.6 | 18.1 -> 21.3 |
+| RULER v2, 64K | 1 | 4.0 -> 6.6 | 50.6 -> 75.0 | 10.2 -> 12.0 |
+| Python source, 30K | 1 | 4.0 -> 4.9 | 45.4 -> 55.4 | 31.3 -> 35.7 |
+| RULER v2, 8K | 4 | 4.6 -> 8.2 | 32.9 -> 45.3 | 81.8 -> 102.4 |
+| RULER v2, 32K | 4 | 4.3 -> 7.4 | 14.5 -> 21.1 | 24.8 -> 25.1 |
+| RULER v2, 64K | 4 | 3.7 -> 6.3 | 7.6 -> 12.7 | 10.9 -> 10.8 |
+| Python source, 30K | 4 | 4.0 -> 5.0 | 25.2 -> 31.0 | 57.5 -> 61.1 |
+
+RULER's answers copy from the prompt, which suits the pages. With four long prompts the prefills take most of the time,
+so the total hardly moves.
 
 ## Chat format
 

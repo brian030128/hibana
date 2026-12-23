@@ -24,6 +24,29 @@ SCALE = c.QK_SCALE * c.HEAD_DIM ** -0.5
 WINDOW_STEPS = 4  # rows of a sequence one program of the window kernel takes: 64 packed rows of 16 query heads
 
 
+class PackedRows:
+    """Packed sequences of their own lengths as the window kernel takes them: programs of WINDOW_STEPS rows, a sequence's
+    last one filled up with copies of its last row. The rows and sequences fix the number of programs, so a CUDA graph
+    holds any split of them; the programs a split leaves over repeat the last sequence's last row."""
+
+    def __init__(self, offsets: torch.Tensor, seq: torch.Tensor, pos: torch.Tensor, kv_indptr: torch.Tensor):
+        """offsets [B + 1]: each sequence's rows; seq, pos [R]: each row's sequence and place in it; kv_indptr [B + 1]:
+        each sequence's keys, its own rows' last."""
+        lengths = offsets.diff()
+        ends = ((lengths + WINDOW_STEPS - 1) // WINDOW_STEPS).cumsum(0)  # each sequence's programs, up to and including it
+        starts = torch.nn.functional.pad(ends[:-1], (1, 0))
+        programs = (seq.shape[0] + (WINDOW_STEPS - 1) * lengths.shape[0]) // WINDOW_STEPS
+        program = torch.arange(programs, device=seq.device)
+        owner = torch.searchsorted(ends, program, right=True).clamp(max=lengths.shape[0] - 1)
+        place = ((program - starts[owner])[:, None] * WINDOW_STEPS + torch.arange(WINDOW_STEPS, device=seq.device)).view(-1)
+        owner = owner.repeat_interleave(WINDOW_STEPS, output_size=programs * WINDOW_STEPS)
+        self.rows = offsets[owner] + torch.minimum(place, lengths[owner] - 1)  # the packed row in each program's place
+        self.cells = starts[seq] * WINDOW_STEPS + pos  # where each packed row's output lands
+        self.row_len = (kv_indptr.diff() - lengths)[seq] + pos + 1  # the keys each row sees
+        self.ends = torch.stack((self.row_len[offsets[:-1]], self.row_len[offsets[1:] - 1]), 1).view(-1)  # first, last row's
+        self.program_starts, self.program_len = kv_indptr[owner[::WINDOW_STEPS]], self.row_len[self.rows]
+
+
 @dataclass
 class Layout:
     """Where a forward's rows find their K/V. `full` and `local` are planned FlashInfer wrappers (a prefill's both; in
@@ -35,6 +58,7 @@ class Layout:
     steps: int = 1
     pages: torch.Tensor | None = None
     window_pages: torch.Tensor | None = None
+    packed: PackedRows | None = None  # a verification of sequences of their own lengths
 
 
 class PrefillPlans:
@@ -114,8 +138,16 @@ class Attention:
         (the largest share that divides them): its 2,048 keys are read again for each share, 2 MB a layer against the
         layer's 290 MB of weights."""
         indptr, indices = layout.index
+        if layout.packed is not None:
+            rows = layout.packed
+            return self._scores(q[rows.rows], caches, rows.program_starts, indices, rows.program_len, p[rows.rows, Q + 2 * KV:], 0,
+                                WINDOW_STEPS)[rows.cells]
         share = next(n for n in range(WINDOW_STEPS, 0, -1) if layout.steps % n == 0)
         starts = indptr[:-1].repeat_interleave(layout.steps // share)
+        return self._scores(q, caches, starts, indices, layout.row_len, p, Q + 2 * KV, share)
+
+    @staticmethod
+    def _scores(q, caches, starts, indices, row_len, gate, gate_offset, steps) -> torch.Tensor:
         none = torch.full(q.shape[:2], float("-inf"), dtype=torch.float32, device=q.device)  # no sink
-        return window_attention(q, None, None, none, caches, starts, indices, layout.row_len, c.SLIDING_WINDOW, SCALE, p, Q + 2 * KV,
-                                share).reshape(q.shape[0], Q)
+        return window_attention(q, None, None, none, caches, starts, indices, row_len, c.SLIDING_WINDOW, SCALE, gate, gate_offset,
+                                steps).reshape(q.shape[0], Q)

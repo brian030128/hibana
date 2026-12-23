@@ -96,17 +96,18 @@ class SpecDecoder:
             raise ValueError("HIBANA_SPEC_POLICY must be fixed or budget")
         if current().spec_policy == "budget":
             # Adaptive verification (engine/depth.RowBudget): the drafts' scores decide what a round verifies, a depth
-            # per request in packed graphs, accepted on the host. The block is drafted whole: one forward costs about
-            # the same at any depth, and its draft graphs stay one per bucket. Packed verification needs Gated DeltaNet
-            # recurrent layers and no side inputs: Flash-Next's QSA and PLE rows have none (under its expert budget
-            # verify rows cost little, so verifying fewer saved nothing there), nor has Nemotron's Mamba-2.
+            # per request in packed graphs, accepted on the host. The block is drafted to the bucket's cap: whole without
+            # a depth table. Packed verification needs Gated DeltaNet recurrent layers or none, and no side inputs:
+            # Flash-Next's QSA and PLE rows have none (under its expert budget verify rows cost little, so verifying
+            # fewer saved nothing there), nor has Nemotron's Mamba-2.
             from hibana.engine.depth import ragged_budgets
             target = executor.target
             if not proposer.requirements.capabilities.scored_drafts:
                 raise ValueError("HIBANA_SPEC_POLICY=budget needs a drafter that scores its drafts (DFlash2): use fixed")
             if current().spec_step_cost:
                 raise ValueError("HIBANA_SPEC_STEP_COST (adaptive depth) does not combine with HIBANA_SPEC_POLICY=budget")
-            if getattr(executor, "extras", None) is not None or getattr(target, "recurrence", "gdn") != "gdn":
+            extras = getattr(executor, "extras", None)
+            if not getattr(extras, "packs_rows", extras is None) or getattr(target, "recurrence", "gdn") != "gdn":
                 raise ValueError(f"HIBANA_SPEC_POLICY=budget verifies packed rows, which {target.name} does not support: use fixed")
             sizes = capture_sizes(executor.max_batch)
             caps = policy.depths if policy is not None else None  # a depth table caps each bucket's depth
@@ -115,7 +116,7 @@ class SpecDecoder:
                                  "plain decode (0) needs HIBANA_SPEC_POLICY=fixed")
             self.depth_policy = RowBudget(self.k, sizes, packed_rows=ragged_budgets(sizes, self.steps), caps=caps)
             proposer.score_drafts = True
-            self.short_drafts = False  # else the proposer's capability (`drafts_short`)
+            self.short_drafts = bool(caps) and proposer.requirements.capabilities.short_drafts
             self.verify_depths = self.depth_policy.verify_depths
         self.width_graphs = {}
         self.device = executor.device
@@ -191,8 +192,10 @@ class SpecDecoder:
             graphs.capture(log=log)
             self.width_graphs[depth] = graphs
         self.verify_graphs = (self.width_graphs.get(self.k) or self.width_graphs[max(self.width_graphs)]) if self.width_graphs else None
-        if self.drafts_short:  # draft graphs at the verify graphs' (depth, buckets)
-            self.proposer.capture_graphs(log=log, depths={d: g.sizes for d, g in self.width_graphs.items()})
+        if self.drafts_short:  # draft graphs at the verify graphs' (depth, buckets), or at the row budget's caps
+            depths = ({d: tuple(b for b in policy.sizes if policy.caps[b] == d) for d in set(policy.caps.values())}
+                      if isinstance(policy, RowBudget) else {d: g.sizes for d, g in self.width_graphs.items()})
+            self.proposer.capture_graphs(log=log, depths=depths)
         else:
             self.proposer.capture_graphs(log=log)
         self.measure_costs(log=log)
@@ -238,8 +241,8 @@ class SpecDecoder:
 
     @property
     def drafts_short(self) -> bool:
-        """Whether a round drafts only the depth it verifies (Capabilities.short_drafts), unless packed rows draft a
-        block drafter's whole block."""
+        """Whether a round drafts only the depth it verifies (Capabilities.short_drafts); packed rows, the bucket's cap in
+        a depth table, else the whole block."""
         return getattr(self, "short_drafts", self.proposer.requirements.capabilities.short_drafts)
 
     def measure_costs(self, log=None) -> None:
@@ -378,14 +381,15 @@ class SpecDecoder:
         toks_t, poss_t, slots_t = rows[0], rows[1], rows[2].to(torch.int32)
         inputs = StepInputs(toks_t, poss_t, slots_t)
         short = self.drafts_short
-        proposed = self.proposer.propose(reqs, new_pages, inputs, graphs=ex.use_graphs, **({"depth": k} if short else {}))
+        drafted = self.k if not short else policy.caps[graph_set.pick(policy.sizes, b_sz)] if packed else k
+        proposed = self.proposer.propose(reqs, new_pages, inputs, graphs=ex.use_graphs, **({"depth": drafted} if short else {}))
         proposal = proposed if isinstance(proposed, Proposal) else Proposal(proposed)
         if proposal.columns is not None:
             proposal.columns.on_wait = self.waiting
         y = proposal.tokens
         s_len = k + 1
         sampled = any(not r.params.greedy for r in reqs)
-        if (y.shape != (b_sz, k if short else self.k) or y.dtype != torch.int64 or y.device.type != self.device.type
+        if (y.shape != (b_sz, drafted) or y.dtype != torch.int64 or y.device.type != self.device.type
                 or (self.device.index is not None and y.device.index != self.device.index)):
             raise ValueError("proposer must return int64 [batch, k] on the target device")
         if getattr(self, "ragged_graphs", None) is not None and ex.use_graphs:
