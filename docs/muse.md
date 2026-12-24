@@ -79,7 +79,7 @@ the products are bound by compute, so a deep tail costs more than it returns.
 
 [Adaptive verification](operations.md#adaptive-verification-dflash2) (`HIBANA_SPEC_POLICY=budget`) is available and off:
 up to 128 rows a verified row costs about 0.2 ms of an 80 to 90 ms forward, so verifying fewer saves little. In
-`throughput`, total tokens/s, one run each (greedy / T = 1):
+`throughput`, 512-token replies to 16 short prompts, total tokens/s, one run each (greedy / T = 1):
 
 | Verification | 8 requests | 16 requests |
 |---|---|---|
@@ -90,21 +90,16 @@ up to 128 rows a verified row costs about 0.2 ms of an 80 to 90 ms forward, so v
 Past its 2,048-token window the draft reads the pages the target attends to most (HiDraft,
 [operations](operations.md#settings)), ranked by the queries and keys of layer 27, the middle full layer. Its pages go to
 `draft-pages/` under this target's SSD directory although the SSD tier is off. `HIBANA_HIDRAFT=0` keeps the window.
-Greedy, up to 1,024 tokens a reply; tokens/s is a request's mean while it decodes, total counts the prefills too:
+On NVIDIA SPEED-Bench (setup [below](#speed), an earlier weight-only kernel) it gives 1.06x the window's total tokens/s
+over 18 cells, 0.93x to 1.45x a cell: the gain is in low-entropy replies, and four long prompts leave little decoding to
+speed up. Geometric means over the three entropies:
 
-| Prompts | Requests | Tokens a round, window -> pages | Tokens/s, window -> pages | Total tokens/s |
-|---|---|---|---|---|
-| RULER v2, 8K | 1 | 4.1 -> 8.6 | 56.6 -> 93.5 | 37.1 -> 64.5 |
-| RULER v2, 32K | 1 | 4.0 -> 6.4 | 51.1 -> 77.6 | 18.1 -> 21.3 |
-| RULER v2, 64K | 1 | 4.0 -> 6.6 | 50.6 -> 75.0 | 10.2 -> 12.0 |
-| Python source, 30K | 1 | 4.0 -> 4.9 | 45.4 -> 55.4 | 31.3 -> 35.7 |
-| RULER v2, 8K | 4 | 4.6 -> 8.2 | 32.9 -> 45.3 | 81.8 -> 102.4 |
-| RULER v2, 32K | 4 | 4.3 -> 7.4 | 14.5 -> 21.1 | 24.8 -> 25.1 |
-| RULER v2, 64K | 4 | 3.7 -> 6.3 | 7.6 -> 12.7 | 10.9 -> 10.8 |
-| Python source, 30K | 4 | 4.0 -> 5.0 | 25.2 -> 31.0 | 57.5 -> 61.1 |
+| Requests | 8K | 16K | 32K |
+|---|---|---|---|
+| 1 | 1.14x | 1.13x | 1.03x |
+| 4 | 1.07x | 1.02x | 0.97x |
 
-RULER's answers copy from the prompt, which suits the pages. With four long prompts the prefills take most of the time,
-so the total hardly moves.
+Replies that copy from the prompt gain most: on RULER v2 one request decodes at 1.46 to 1.67 times the window's speed.
 
 ## Chat format
 
@@ -114,16 +109,21 @@ content, those to a tool the calls. The efforts are `low`, `medium`, `high` and 
 
 ## Speed
 
-One GB10, 512-token replies to short prompts at low effort, total tokens/s, one run each. vLLM served the same
-checkpoint and draft, at the better of its 7 and 15 drafts and of its BF16 and NVFP4 K/V for each cell, with its
-weight-only products on b12x (the kernels it picks by default did not load on the tested driver).
+NVIDIA SPEED-Bench's throughput prompts on one GB10: greedy, low effort, up to 1,024 tokens a reply, total tokens/s with the
+prefills, one run each of 8 prompts a cell (16 at 8 requests, 32 at 16), Hibana / vLLM:
 
-| Requests | Hibana greedy | vLLM greedy | Hibana T = 1 | vLLM T = 1 |
-|---|---|---|---|---|
-| 1 | 41.3 | 34.7 | 40.3 | 32.0 |
-| 4 | 132.0 | 112.4 | 127.7 | 104.4 |
-| 8 | 232.9 | 199.6 | 223.3 | 175.2 |
-| 16 | 391.9 | 329.4 | 371.5 | 289.2 |
+| Prompt | Requests | Low entropy | Mixed | High entropy | Geometric mean |
+|---|---|---|---|---|---|
+| 8K | 1 | 57.8 / 31.7 | 39.8 / 31.6 | 22.9 / 19.3 | 1.40x |
+| 8K | 4 | 109.9 / 72.4 | 94.3 / 76.2 | 58.6 / 48.7 | 1.31x |
+| 8K | 8 | 150.0 / 100.0 | 130.4 / 104.4 | 94.7 / 76.9 | 1.32x |
+| 8K | 16 | 167.9 / 118.5 | 166.2 / 117.8 | 125.9 / 87.5 | 1.42x |
+| 32K | 1 | 35.9 / 22.3 | 30.6 / 24.1 | 18.7 / 14.8 | 1.37x |
+| 32K | 4 | 52.6 / 37.5 | 34.5 / 29.3 | 35.6 / 26.3 | 1.31x |
 
-A cold prompt with the draft on prefills at about 2,800 to 3,100 tokens/s at 6.8K tokens and 2,790 at 27K (vLLM: 2,130 and
-2,040).
+Hibana ran `fast` up to 4 requests and `throughput` above. vLLM served the same checkpoint, draft and rendered prompts with
+BF16 K/V, 15 drafts up to 4 requests and 7 above, its weight-only products on b12x (the kernels it picks by default did not
+load on the tested driver) and its default of 2,048 scheduled tokens a step.
+
+A step prefills one request, so prompts that arrive together finish in turn. The table predates this: with 4 prompts of 7,400
+tokens it brought the mean time to first token from 9.5 to 7.1 s (the first from 6.7 to 3.4 s), with 8 from 17.0 to 13.7 s.

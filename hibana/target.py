@@ -62,6 +62,8 @@ class Target:
     prefill_chunk: int = 2048
     # The chunk when one request prefills and nothing decodes (`SchedulerConfig.solo_chunk_size`; 0: prefill_chunk).
     solo_prefill_chunk: int = 0
+    # Prompt tokens a step prefills across requests (`SchedulerConfig.prefill_budget`)
+    prefill_budget: int = 4096
     # The activation blocks PyTorch keeps cached after the pools, which the pool plan leaves room for (0:
     # `ledger.ACTIVATION_BYTES`); a target whose largest prefill chunk caches more sets its own.
     activation_bytes: int = 0
@@ -561,6 +563,7 @@ def _muse() -> Target:
         linear_conv_kernel=1, vocab_size=c.VOCAB_SIZE, rms_norm_eps=c.RMS_NORM_EPS,
         max_position_embeddings=c.MAX_POSITION_EMBEDDINGS, nvfp4_group_size=c.NVFP4_GROUP_SIZE,
         weight_load_peak_bytes=c.WEIGHT_LOAD_PEAK_BYTES, prefill_chunk=c.PREFILL_CHUNK,
+        prefill_budget=c.PREFILL_CHUNK,  # one request a step: prompts that arrive together finish in turn
         stop_token_ids=c.STOP_TOKEN_IDS, kv_formats=("nvfp4", "fp8", "sim-bf16"), chat_format="muse",
         template_defaults=(("bos_token", "<|begin_of_text|>"),),
         template_efforts=tuple(c.TEMPLATE_EFFORTS.items()),
