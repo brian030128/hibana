@@ -19,6 +19,7 @@ from hibana.kernels.inkling_prefill import softcap
 from hibana.kernels.muse import sandwich
 from hibana.model.mlp import Mlp
 from hibana.model.muse import config as c
+from hibana.model.muse import mixed
 from hibana.model.muse.attention import Attention, Layout, PackedRows, PrefillPlans
 from hibana.model.muse.linear import PackedLinear, compile_kernels
 from hibana.model.rope import PartialRotary
@@ -60,7 +61,7 @@ class Layer:
         self.input_norm, self.post_attention = norm("input"), norm("post_attention")
         self.pre_mlp, self.post_mlp = norm("pre_feedforward"), norm("post_feedforward")
         self.attn = Attention(w, f"{p}.self_attn", index, device, cos_sin)
-        self.mlp = Mlp(w, f"{p}.mlp", device, c.INTERMEDIATE_SIZE)
+        self.mlp = mixed.Mlp(w, f"{p}.mlp", device) if isinstance(w, mixed.Folder) else Mlp(w, f"{p}.mlp", device, c.INTERMEDIATE_SIZE)
 
     def forward(self, x: torch.Tensor, hidden: torch.Tensor, following: torch.Tensor, positions: torch.Tensor, layout: Layout | None,
                 kv_pool) -> torch.Tensor:
@@ -80,7 +81,7 @@ class Muse:
         self.device, self.target = torch.device(device), target
         target.load_model_config(snap)
         started = time.perf_counter()
-        w = SnapshotWeights(snap)
+        w = mixed.Folder(Path(cfg.muse_weights)) if cfg.muse_weights else SnapshotWeights(snap)
         self.embed = self._embedding(w)
         self.unit = torch.ones(c.HIDDEN_SIZE, dtype=torch.float32, device=self.device)  # the embedding norm has no weight
         self.rope = PartialRotary(c.HEAD_DIM, c.HEAD_DIM, c.ROPE_THETA, (cfg.max_context or target.context_length) + 32, self.device)
@@ -92,7 +93,7 @@ class Muse:
             if log and (i + 1) % 13 == 0:
                 log(f"  loaded {i + 1}/{c.NUM_LAYERS} layers ({time.perf_counter() - started:.0f}s)")
         self.final_norm = w.get(f"{c.PREFIX}.norm.weight").to(self.device).float()
-        self.lm_head = PackedLinear.load(w, ["lm_head"], self.device)
+        self.lm_head = mixed.head(w, self.device) if cfg.muse_weights else PackedLinear.load(w, ["lm_head"], self.device)
         w.close()
         compile_kernels()
         torch.cuda.synchronize()
@@ -105,6 +106,8 @@ class Muse:
     def _embedding(self, w) -> torch.Tensor:
         """The NVFP4 embedding as BF16 rows."""
         name = f"{c.PREFIX}.embed_tokens"
+        if isinstance(w, mixed.Folder):
+            return w.get(f"{name}.weight").to(self.device, torch.bfloat16)
         codes, scales, gain = (w.get(f"{name}.{part}").to(self.device) for part in ("weight", "weight_scale", "weight_scale_2"))
         out = torch.empty((c.VOCAB_SIZE, c.HIDDEN_SIZE), dtype=torch.bfloat16, device=self.device)
         for i in range(0, c.VOCAB_SIZE, 16384):

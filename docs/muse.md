@@ -107,6 +107,37 @@ speed up. Geometric means over the three entropies:
 
 Replies that copy from the prompt gain most: on RULER v2 one request decodes at 1.46 to 1.67 times the window's speed.
 
+## 3-bit reads
+
+Two settings, both off by default, replace a round's reads outside the 52 layers by 3-bit ones ([w3](../hibana/kernels/w3.py)):
+
+- `HIBANA_MUSE_LM_HEAD=w3`, for `HIBANA_MUSE_WEIGHTS` with a BF16 head (2.7 GB, read by verification and by the draft's
+  selector): a 3-bit copy (0.55 GB) scores the vocabulary and the BF16 rows score its best 128 tokens again. One read of
+  16 rows takes 2.6 ms instead of 11.7. On 36,608 verification rows of 32 replies the BF16 argmax was always among the
+  copy's best 32 and the final argmax never changed. At temperature 1 (top-p 0.95, top-k 64) the total variation from the
+  BF16 head's law averages 1e-5; BF16's own rounding of the logits is worth 1e-3. Without top-k and top-p it is 4e-5.
+- `HIBANA_DRAFT_HEAD=w3` gives that read to the draft's selector alone and leaves verification on the BF16 head.
+- `HIBANA_MUSE_DRAFT`, for any weights, changes what the draft reads: `w3-conv` its convolutions' ten BF16 projections in
+  3-bit copies (0.30 ms a round instead of 1.04), `w3` its NVFP4 projections too (4.5 ms instead of 6.1). Drafting for
+  the same 12,035 tokens, `w3-conv` changed the tokens a round by -0.1% +- 0.4, `w3` by -1.9% +- 0.7.
+
+## Prefill copies
+
+`HIBANA_MUSE_WEIGHTS=DIR` serves the BF16 checkpoint, or one whose projections are each 3-bit, NVFP4, FP8 or BF16, in place
+of the pinned release. The 3-bit kernel is bound by its FP32 group scales at 119 TFLOP/s, so a prefill chunk runs at about
+half the pinned release's speed. `HIBANA_MUSE_PREFILL` gives calls of more than 128 rows second copies of the weights; it is
+`exact` (none) by default, and the others change the logits of the prompt. One GB10, a mixed 3-bit checkpoint, KL
+and top-1 agreement against its own `exact` prefill over eight texts of 2,048 tokens:
+
+| Setting | Formats | 32K prompt, tok/s | Extra memory | KL | Same top token |
+|---|---|---|---|---|---|
+| `exact` | the checkpoint's | 1,402 | 0 | reference | reference |
+| `fp8` | MXFP8 on both sides | 2,197 | 24.9 GiB | 0.024 | 97.0% |
+| `fp4` | MXFP8 attention, NVFP4 MLPs on both sides | 3,215 | 15.2 GiB | 0.050 | 94.7% |
+
+The pinned release reads the same prompt at 2,719 tok/s. There `fp8` and `fp4` give its attention MXFP8 copies (4.4 GiB,
+3,201 tok/s). `fp4` encodes its copies at every start, about 75 s.
+
 ## Chat format
 
 A reply is a sequence of messages, each to a recipient: those to itself are the reasoning, those to the user the

@@ -159,6 +159,13 @@ class ParallelDraftModel:
             return self.fp8_weights[name](x)
         return x @ self.weights[name].T
 
+    def _queries_kv(self, x, prefix):
+        return self._linear(x, prefix + 'self_attn.q_proj.weight'), self._linear(x, prefix + 'self_attn.kv')
+
+    def _mlp(self, x, prefix):
+        gate, up = self._linear(x, prefix + 'mlp.gate_up').chunk(2, dim=-1)
+        return self._linear(F.silu(gate) * up, prefix + 'mlp.down_proj.weight')
+
     @property
     def bytes(self):
         return (sum(t.numel() * t.element_size() for t in (*self.weights.values(), self.cos, self.sin))
@@ -183,7 +190,7 @@ class ParallelDraftModel:
             rotate_and_cache(k, v.view(-1, self.kv_heads, self.head_dim), positions, self.cos, self.sin, (keys, values), pages)
 
     def _prepare_conv(self, hidden, name):
-        coefficients = (hidden @ self.weights[name + '.kernel_projection.weight'].T).view(*hidden.shape[:-1], 2, 2, self.hidden // 16)
+        coefficients = self._linear(hidden, name + '.kernel_projection.weight').view(*hidden.shape[:-1], 2, 2, self.hidden // 16)
         return convolve(hidden, coefficients[:, :, 0], self.weights[name + '.base_kernel'][0]), coefficients[:, :, 1]
 
     def _finish_conv(self, hidden, coefficients, name):
@@ -208,8 +215,9 @@ class ParallelDraftModel:
             x = rms(hidden, self.weights[p + 'input_layernorm.weight'], self.eps)
             x, coefficients = self._prepare_conv(x, p + 'attention_conv')
             flat = x.view(-1, self.hidden)
-            q = rms(self._linear(flat, p + 'self_attn.q_proj.weight').view(-1, self.heads, self.head_dim), self.weights[p + 'self_attn.q_norm.weight'], self.eps)
-            k, v = self._linear(flat, p + 'self_attn.kv').chunk(2, dim=-1)
+            q, kv = self._queries_kv(flat, p)
+            q = rms(q.view(-1, self.heads, self.head_dim), self.weights[p + 'self_attn.q_norm.weight'], self.eps)
+            k, v = kv.chunk(2, dim=-1)
             k = rms(k.view(-1, self.kv_heads, self.head_dim), self.weights[p + 'self_attn.k_norm.weight'], self.eps)
             q = rotate(q, positions, self.cos, self.sin)
             rotate_and_cache(k, v.view(-1, self.kv_heads, self.head_dim), positions, self.cos, self.sin, caches[layer], pages)
@@ -219,8 +227,7 @@ class ParallelDraftModel:
             residual = hidden
             x = rms(hidden, self.weights[p + 'post_attention_layernorm.weight'], self.eps)
             x, coefficients = self._prepare_conv(x, p + 'mlp_conv')
-            gate, up = self._linear(x, p + 'mlp.gate_up').chunk(2, dim=-1)
-            x = self._linear(F.silu(gate) * up, p + 'mlp.down_proj.weight')
+            x = self._mlp(x, p)
             hidden = residual + self._finish_conv(x, coefficients, p + 'mlp_conv')
         return rms(hidden, self.weights['norm.weight'], self.eps)
 

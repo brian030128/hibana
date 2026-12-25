@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Muse Glimmer's weight-only projections: the checkpoint's NVFP4 weights under BF16 activations, on FlashInfer's CuTe
-DSL GEMM. Nothing quantizes activations."""
+DSL GEMM and, for up to 16 rows, `kernels/fp4.py`. Nothing quantizes activations."""
 
 from __future__ import annotations
 
@@ -8,13 +8,13 @@ from dataclasses import dataclass
 
 import torch
 
+from hibana.kernels import fp4
 from hibana.model.muse.config import PREFILL_CHUNK, PRODUCT_ROWS
 from hibana.weights.modelopt import swizzle_block_scales
 
 # (most rows, (tile, atom layout, dequantization prefetch)). Every tile gives the same bits, so the row count only picks
 # the fastest; one compiled program serves every shape
-TILES = ((16, ((16, 64, 128), (1, 2, 1), 0)),
-         (64, ((32, 64, 128), (2, 2, 1), 1)),
+TILES = ((64, ((32, 64, 128), (2, 2, 1), 1)),
          (None, ((64, 128, 128), (2, 2, 1), 1)))
 
 
@@ -25,6 +25,7 @@ def _kernel(tile, atoms, prefetch):
 
 def compile_kernels() -> None:
     """Compile every tile while loading, so no request waits for one (FlashInfer caches them)."""
+    fp4._module()
     for _, tile in TILES:
         _kernel(*tile)
 
@@ -65,6 +66,9 @@ class PackedLinear:
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         rows = x.reshape(-1, self.in_features).contiguous()
         out = torch.empty((len(rows), self.out_features), dtype=torch.bfloat16, device=rows.device)
+        if len(rows) <= fp4.MAX_ROWS and self.out_features >= fp4.MIN_COLUMNS:
+            fp4.fp4_linear(rows, self.weight, self.scales, self.gain, out)
+            return out.view(*x.shape[:-1], -1)
         piece = PRODUCT_ROWS.get(self.in_features, PREFILL_CHUNK)
         for part, result in zip(rows.split(piece), out.split(piece)):
             tile = next(tile for most, tile in TILES if most is None or len(part) <= most)

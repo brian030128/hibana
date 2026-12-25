@@ -50,8 +50,9 @@ NVFP4_GROUP_SIZE = 16
 WEIGHT_LOAD_PEAK_BYTES = 20 * 2**30
 PREFILL_CHUNK = 2048
 # Rows a weight-only product takes at once, by its input width: a prefill chunk's activations past the L2 cache slow it
-# (one GB10, 2,048 rows of [8704, 6656]: 4.6 ms whole, 2.9 in halves; the draft's [6656, 33280]: 21.9 and 11.5 in quarters)
-PRODUCT_ROWS = {6656: 1024, 33280: 512}
+# (one GB10, 2,048 rows of [8704, 6656]: 4.6 ms whole, 2.9 in halves; [6656, 19968]: 13.2 and 7.0 in quarters; the draft's
+# [6656, 33280]: 21.9 and 11.5 in quarters)
+PRODUCT_ROWS = {6656: 1024, 19968: 512, 33280: 512}
 
 EXPECTED = {
     "hidden_size": HIDDEN_SIZE, "intermediate_size": INTERMEDIATE_SIZE, "num_hidden_layers": NUM_LAYERS, "vocab_size": VOCAB_SIZE,

@@ -47,7 +47,7 @@ def load_cuda_extension(prefix: str, src: Path, *, extra_cuda_cflags: list[str] 
 def needed(target, cfg, tp_size: int = 1) -> list:
     """The extension loaders serving `target` under `cfg` calls at its first uses. A loader missing here still builds
     at its first use, as before; one listed that the target never calls only costs its build."""
-    from hibana.kernels import (accept_match, fp8_gemv_cuda, gdn_verify, inkling, kv_copy, nemotron_moe, nf12,
+    from hibana.kernels import (accept_match, fp4, fp8_gemv_cuda, gdn_verify, inkling, kv_copy, nemotron_moe, nf12,
                                 nvfp4_moe, shortlist_rescore, verify_attn_cuda, w3)
     spec = cfg.spec not in (None, "", "0")  # the server installs its resolved depth; None: a tool without speculation
     loaders = []
@@ -55,6 +55,8 @@ def needed(target, cfg, tp_size: int = 1) -> list:
         loaders.append(inkling._module)
         if cfg.inkling_trunk == "nf12":
             loaders.append(nf12._module)
+    if target.family == "muse":
+        loaders += [fp4._module] + [w3._module] * bool(cfg.muse_weights)
     if target.family == "nemochonk":
         from hibana.kernels import dsa_indexer, gdp, mxfp4_moe, mxfp8, sparse_mqa, wide_residual
         loaders += [gdp._module, gdp._conv_module, mxfp4_moe._module, mxfp8._small_module,

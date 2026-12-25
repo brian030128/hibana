@@ -128,6 +128,10 @@ class EngineConfig:
     # --- weights and numerics
     w3_decode: bool = False                   # HIBANA_W3_DECODE: 3-bit decode copies for calls of <= 128 rows (the 27B's layers and FP8 draft; Flash-Next's trunk <= 64; Inkling's experts at every call)
     w3_checkpoint: str | None = None          # HIBANA_W3_CHECKPOINT: the target's calibrated copies (required on Flash-Next; the 27B rounds to nearest without)
+    muse_weights: str | None = None           # HIBANA_MUSE_WEIGHTS: a directory of Muse Glimmer weights to serve instead of the pinned NVFP4 release (model/muse/mixed.py)
+    muse_lm_head: str = "bf16"                # HIBANA_MUSE_LM_HEAD: how HIBANA_MUSE_WEIGHTS' BF16 lm_head is read: bf16 | w3 (a 3-bit copy scores every token, the BF16 rows its best 128 again)
+    muse_draft: str = "nvfp4"                 # HIBANA_MUSE_DRAFT: Muse Glimmer's DFlash2 projections: nvfp4 (the checkpoint's) | w3-conv (3-bit copies of its BF16 convolution projections) | w3 (of all of them)
+    muse_prefill: str = "exact"               # HIBANA_MUSE_PREFILL: Muse Glimmer's prefill: exact, or from second copies: fp8 (MXFP8 on both sides) or fp4 (that for the attention, NVFP4 on both sides for the MLPs; model/muse/prefill.py)
     w3_warning: str | None = None             # HIBANA_W3_WARNING: why the launcher serves without the profile's calibrated copies
     stable_numerics: bool = False             # HIBANA_STABLE_NUMERICS: M-invariant prefill kernels
     gdn_prefill: str = "auto"                 # HIBANA_GDN_PREFILL: auto (CuTe on SM12x), cute, triton
@@ -199,8 +203,14 @@ class EngineConfig:
     def __post_init__(self) -> None:
         if self.nemochonk_lm_head not in ("bf16", "fp8", "w3"):
             raise ValueError(f"HIBANA_NEMOCHONK_LM_HEAD must be bf16, fp8 or w3; got {self.nemochonk_lm_head!r}")
+        if self.muse_lm_head not in ("bf16", "w3"):
+            raise ValueError(f"HIBANA_MUSE_LM_HEAD must be bf16 or w3; got {self.muse_lm_head!r}")
+        if self.muse_draft not in ("nvfp4", "w3-conv", "w3"):
+            raise ValueError(f"HIBANA_MUSE_DRAFT must be nvfp4, w3-conv or w3; got {self.muse_draft!r}")
         if self.nemochonk_trunk not in ("bf16", "nf12", "fp8"):
             raise ValueError(f"HIBANA_NEMOCHONK_TRUNK must be bf16, nf12 or fp8; got {self.nemochonk_trunk!r}")
+        if self.muse_prefill not in ("exact", "fp8", "fp4"):
+            raise ValueError(f"HIBANA_MUSE_PREFILL must be exact, fp8 or fp4; got {self.muse_prefill!r}")
         if self.qsa_prefill_backend not in ("original", "auto", "optimized"):
             raise ValueError("HIBANA_QSA_PREFILL_BACKEND must be original, auto, or optimized; "
                              f"got {self.qsa_prefill_backend!r}")
@@ -244,6 +254,10 @@ class EngineConfig:
             tp_allreduce=_str(e, "HIBANA_TP_ALLREDUCE", "rdma"),
             w3_decode=_flag(e, "HIBANA_W3_DECODE"),
             w3_checkpoint=_str(e, "HIBANA_W3_CHECKPOINT"),
+            muse_weights=_str(e, "HIBANA_MUSE_WEIGHTS"),
+            muse_lm_head=_str(e, "HIBANA_MUSE_LM_HEAD", "bf16"),
+            muse_draft=_str(e, "HIBANA_MUSE_DRAFT", "nvfp4"),
+            muse_prefill=_str(e, "HIBANA_MUSE_PREFILL", "exact"),
             w3_warning=_str(e, "HIBANA_W3_WARNING"),
             stable_numerics=_flag(e, "HIBANA_STABLE_NUMERICS"),
             gdn_prefill=_str(e, "HIBANA_GDN_PREFILL", "auto"),

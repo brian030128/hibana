@@ -70,6 +70,20 @@ def test_packed_linear_matches_the_dequantized_product(rows):
     assert torch.equal(out[-1:], lin(x[-1:]))  # a row's bits do not depend on its company
 
 
+def test_short_head_scores_its_shortlist_with_the_bf16_rows():
+    """Vocabularies are not a multiple of the 3-bit kernel's 128 rows: a padded row must never be a candidate."""
+    from hibana.model.muse.mixed import ShortHead
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    weight = torch.randn(1000, 6656, generator=gen, device="cuda").bfloat16()
+    x = (weight[torch.arange(0, 1000, 59)].float() + torch.randn(17, 6656, generator=gen, device="cuda")).bfloat16()
+    want = (x.double() @ weight.double().T).float().bfloat16()
+    head = ShortHead(weight)
+    logits, (values, ids) = head(x), head.topk(x, 8)
+    assert logits.shape == want.shape and torch.equal(logits.argmax(-1), want.argmax(-1))
+    assert ((logits == want).sum(-1) >= head.RESCORE).all()
+    assert torch.equal(values, want.gather(-1, ids)) and torch.equal(ids[:, 0], want.argmax(-1))
+
+
 @pytest.mark.parametrize("lengths", [(16, 4, 1, 8), (1, 1, 1), (5, 16, 2), (16,)])
 def test_packed_window_rows_match_each_row_alone(lengths):
     """Adaptive verification's packed sequences: contexts within and past the window, and one key short of a block."""

@@ -11,11 +11,13 @@ from dataclasses import dataclass
 
 import torch
 
+from hibana.engine.config import current
 from hibana.kernels.attention_plan import AttentionGeometry, AttentionPlanner, host_indptr
 from hibana.kernels.inkling_attention import attention as window_attention
 from hibana.kernels.muse import gated
 from hibana.kernels.qk_norm_rope import norm_rope
 from hibana.model.muse import config as c
+from hibana.model.muse import mixed, prefill
 from hibana.model.muse.linear import PackedLinear
 
 Q = c.NUM_ATTENTION_HEADS * c.HEAD_DIM
@@ -101,8 +103,19 @@ class Attention:
     def __init__(self, w, prefix: str, index: int, device: torch.device, cos_sin: torch.Tensor):
         self.index, self.local = index, index in c.LOCAL_LAYERS
         # one product: the checkpoint's four projections share their tensor scale
-        self.qkvg = PackedLinear.load(w, [f"{prefix}.{name}_proj" for name in ("q", "k", "v", "gate")], device)
-        self.o = PackedLinear.load(w, [f"{prefix}.o_proj"], device)
+        names = [f"{prefix}.{name}_proj" for name in ("q", "k", "v", "gate")]
+        if isinstance(w, mixed.Folder):
+            # q and gate side by side, where both are 3-bit one product; the keys and values another
+            names = [names[i] for i in (0, 3, 1, 2)]
+            self.qkvg = mixed.Stacked([mixed.linear(w, name, device) for name in names])
+            self.gate_at, self.k_at = Q, 2 * Q
+            self.o = mixed.linear(w, f"{prefix}.o_proj", device)
+        else:
+            self.qkvg = PackedLinear.load(w, names, device)
+            self.k_at, self.gate_at = Q, Q + 2 * KV
+            self.o = PackedLinear.load(w, [f"{prefix}.o_proj"], device)
+        if current().muse_prefill != "exact":
+            self.qkvg, self.o = prefill.TwoWay(self.qkvg, w, names, device), prefill.TwoWay(self.o, w, [f"{prefix}.o_proj"], device)
         self.cos_sin = cos_sin  # a full layer's: one row, the identity rotation
         self.unit = torch.zeros(c.HEAD_DIM, dtype=torch.bfloat16, device=device)  # the QK norms have no weight
 
@@ -112,9 +125,9 @@ class Attention:
         at = positions if self.local else torch.zeros_like(positions)
         heads = lambda first, n: p[:, first:first + n * c.HEAD_DIM].view(t, n, c.HEAD_DIM)  # noqa: E731
         q = norm_rope(heads(0, c.NUM_ATTENTION_HEADS), at, self.cos_sin, self.unit, c.HEAD_DIM, c.RMS_NORM_EPS)
-        k = norm_rope(heads(Q, c.NUM_KV_HEADS), at, self.cos_sin, self.unit, c.HEAD_DIM, c.RMS_NORM_EPS)
-        v = heads(Q + KV, c.NUM_KV_HEADS).contiguous()
-        gate = p[:, Q + 2 * KV:]
+        k = norm_rope(heads(self.k_at, c.NUM_KV_HEADS), at, self.cos_sin, self.unit, c.HEAD_DIM, c.RMS_NORM_EPS)
+        v = heads(self.k_at + KV, c.NUM_KV_HEADS).contiguous()
+        gate = p[:, self.gate_at:self.gate_at + Q]
         if layout is None:
             return self.o(gated(reference(q, k, v, c.SLIDING_WINDOW if self.local else None).reshape(t, Q), gate))
         if self.local:
@@ -140,11 +153,11 @@ class Attention:
         indptr, indices = layout.index
         if layout.packed is not None:
             rows = layout.packed
-            return self._scores(q[rows.rows], caches, rows.program_starts, indices, rows.program_len, p[rows.rows, Q + 2 * KV:], 0,
+            return self._scores(q[rows.rows], caches, rows.program_starts, indices, rows.program_len, p[rows.rows, self.gate_at:self.gate_at + Q], 0,
                                 WINDOW_STEPS)[rows.cells]
         share = next(n for n in range(WINDOW_STEPS, 0, -1) if layout.steps % n == 0)
         starts = indptr[:-1].repeat_interleave(layout.steps // share)
-        return self._scores(q, caches, starts, indices, layout.row_len, p, Q + 2 * KV, share)
+        return self._scores(q, caches, starts, indices, layout.row_len, p, self.gate_at, share)
 
     @staticmethod
     def _scores(q, caches, starts, indices, row_len, gate, gate_offset, steps) -> torch.Tensor:

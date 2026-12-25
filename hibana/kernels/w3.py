@@ -335,6 +335,8 @@ SPLITS: dict[tuple[int, int, int], int] = {  # (N, K, rows) -> splits
     (12288, 3072, 16): 1, (12288, 3072, 32): 1, (12288, 3072, 64): 1,
     (3072, 12288, 16): 8, (3072, 12288, 32): 4, (3072, 12288, 64): 4,
     (262144, 3072, 16): 1, (262144, 3072, 32): 1, (262144, 3072, 64): 1,
+    # Muse Glimmer's gate or up; its other shapes are in WIDE
+    (19968, 6656, 16): 1, (8192, 6656, 32): 1,
 }
 SPLIT_TARGET = {16: 192, 32: 96, 64: 48}  # blocks (4 warps, 128 rows) a launch should reach before K stays whole
 
@@ -349,11 +351,12 @@ def splits_for(n: int, k: int, m: int = 16) -> int:
     return splits
 
 
-# The wide kernel per (N, K) and row bucket (48: 33-48 rows, 64: 49-64, 128: more): (config, splits), config =
+# The wide kernel per (N, K) and row bucket (16: up to 16 rows, 32: 17-32, 48: 33-48, 64: 49-64, 128: more): (config, splits), config =
 # MT * 1000 + WM * 100 + WN * 10 + STAGES (csrc/w3_gemm.cu `wide`), or None for the narrow kernel. Fastest of the
 # compiled configurations and splits on GB10 with the weights cycled through more than L2 holds (the 128 bucket:
 # least total time over 80, 96, 112 and 128 rows). At 33-64 rows it is 2-10% faster than the narrow kernel on the
-# large matrices and 20-40% on the small ones; up to 32 rows the narrow kernel's weight stream wins.
+# large matrices and 20-40% on the small ones; up to 32 rows the narrow kernel's weight stream wins,
+# but on Muse's small matrices and its down projection (4-14% at 16 rows).
 WIDE: dict[tuple[int, int], dict[int, tuple[int, int] | None]] = {
     # the 27B: MLP gate_up, down; GDN in_qkv, in_z (and attention o), out; attention qkv; DFlash2 draft q, o
     (34816, 5120): {48: None, 64: (4143, 1), 128: (8183, 1)},
@@ -379,15 +382,20 @@ WIDE: dict[tuple[int, int], dict[int, tuple[int, int] | None]] = {
     (12288, 3072): {48: None, 64: (4142, 1), 128: (8144, 1)},
     (3072, 12288): {48: None, 64: (4142, 4), 128: (8144, 1)},
     (262144, 3072): {48: (3144, 1), 64: (4143, 1), 128: (8144, 1)},
+    # Muse Glimmer's MLP gate|up, gate or up, down; attention q|gate, q or gate, o (the 128 bucket is the untuned rule's)
+    (39936, 6656): {48: (3144, 1), 64: (2144, 1), 128: (8144, 1)},
+    (19968, 6656): {48: (3143, 1), 64: (4143, 1), 128: (8144, 1)},
+    (6656, 19968): {16: (1125, 1), 32: (2144, 1), 48: (3143, 1), 64: (2144, 4), 128: (8144, 1)},
+    (8192, 6656): {16: (1125, 1), 48: (3143, 1), 64: (4143, 1), 128: (8144, 1)},
+    (4096, 6656): {16: (1125, 4), 32: (2144, 2), 48: (3143, 2), 64: (2144, 4), 128: (8144, 2)},
+    (6656, 4096): {16: (1125, 4), 32: (2144, 1), 48: (3143, 1), 64: (4143, 1), 128: (8144, 1)},
 }
 
 
 def wide_for(n: int, k: int, m: int) -> tuple[int, int] | None:
     """(config, splits) of the wide kernel for an [m, k] x [k, n] call, or None for the narrow kernel."""
-    if m <= 32:
-        return None
     if (n, k) in WIDE:
-        return WIDE[(n, k)][48 if m <= 48 else 64 if m <= 64 else 128]
+        return WIDE[(n, k)].get(16 if m <= 16 else 32 if m <= 32 else 48 if m <= 48 else 64 if m <= 64 else 128)
     if m <= NARROW_ROWS:
         return None
     # other shapes: eight row tiles per warp, K split until the launch fills the GPU about once
@@ -455,6 +463,15 @@ def w3_linear(x: torch.Tensor, w3: W3Weight, x_scale: torch.Tensor | None = None
     splits = splits or splits_for(n, k, m)
     ws, counters = _workspace(x.device, splits * m * n if splits > 1 else 0, n // 128)
     return _module().w3_gemm(x_q, scale, w3.planes, w3.scales, w3.row_scale, w3.lut, splits, ws, counters, out)
+
+
+def w3_prefill(x_q: torch.Tensor, w3: W3Weight, scale: torch.Tensor) -> torch.Tensor:
+    """`w3_linear` for a prefill chunk of any number of E4M3 rows with a scale per 32-group, in one launch: the blocks of
+    a weight tile's rows run side by side, so it comes from memory once, and the bits are those of 128-row calls.
+    2,048 rows of [39936, 6656]: 9.2 ms against 12.3 in 128-row calls (119 TFLOP/s; an FP8 GEMM without group scales
+    reaches 204)."""
+    ws, counters = _workspace(x_q.device, 0, 0)
+    return _module().w3_gemm_wide(x_q, scale, w3.planes, w3.scales, w3.row_scale, w3.lut, 8183, 1, ws, counters, None)
 
 
 # ------------------------------------------------------------------ attaching to the served model

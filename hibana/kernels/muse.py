@@ -66,3 +66,22 @@ def gated(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     _gate_kernel[(rows, n // 1024)](x, gate, out, gate.stride(0), N=n, BLOCK=1024, num_warps=4)
     return out
+
+
+@triton.jit
+def _row_dots_kernel(X, Weight, Rows, Out, stride_x, R, K: tl.constexpr, BLOCK: tl.constexpr):
+    row, i = tl.program_id(0).to(tl.int64), tl.program_id(1)
+    x_at, w_at = X + row * stride_x, Weight + tl.load(Rows + row * R + i) * K
+    total = tl.zeros((BLOCK,), tl.float32)
+    for start in tl.static_range(0, K, BLOCK):
+        at = start + tl.arange(0, BLOCK)
+        total += tl.load(x_at + at, at < K, 0.0).to(tl.float32) * tl.load(w_at + at, at < K, 0.0).to(tl.float32)
+    tl.store(Out + row * R + i, tl.sum(total, 0).to(tl.bfloat16))
+
+
+def row_dots(x: torch.Tensor, weight: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    """BF16(x[i] . weight[rows[i, j]]) summed in FP32: x BF16 [M, K], weight BF16 [N, K], rows int64 [M, R] -> [M, R]."""
+    rows = rows.contiguous()
+    out = torch.empty(rows.shape, dtype=torch.bfloat16, device=x.device)
+    _row_dots_kernel[tuple(rows.shape)](x, weight, rows, out, x.stride(0), rows.shape[1], K=weight.shape[1], BLOCK=512, num_warps=4)
+    return out

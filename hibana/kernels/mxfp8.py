@@ -311,6 +311,42 @@ def clamped_relu2_mxfp8(
 
 
 @triton.jit
+def _prefill_mxfp8_kernel(X, Q, S, M, K: tl.constexpr, stride_x, BLOCK_G: tl.constexpr, GATED: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    grps = tl.program_id(1) * BLOCK_G + tl.arange(0, BLOCK_G)
+    valid_row = row < M
+    valid_g = grps < (K // 32)
+    offs = grps[:, None] * 32 + tl.arange(0, 32)[None, :]
+    mask = (valid_row & valid_g)[:, None]
+    x = tl.load(X + row * stride_x + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    if GATED:
+        up = tl.load(X + row * stride_x + K + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        x = (tl.div_rn(x, 1.0 + libdevice.exp(-x)) * up).to(tl.bfloat16).to(tl.float32)
+    raw = tl.max(tl.abs(x), 1) * (1.0 / 448.0)
+    bits = raw.to(tl.int32, bitcast=True)
+    exp = (bits >> 23) & 0xFF
+    e8m0 = tl.where(valid_row, tl.where(raw == 0.0, 0, tl.minimum(exp + ((bits & 0x7FFFFF) != 0).to(tl.int32), 254)), 0)
+    inv = tl.where(e8m0 == 0, 0.0, ((254 - e8m0) << 23).to(tl.float32, bitcast=True))
+    tl.store(Q + row * K + offs, (x * inv[:, None]).to(tl.float8e4nv, fp_downcast_rounding="rtne"), mask=mask)
+    swizzled = (grps % 4) + (grps // 4) * 512 + (row % 32) * 16 + ((row % 128) // 32) * 4 + (row // 128) * 128 * (K // 32)
+    tl.store(S + swizzled, e8m0.to(tl.uint8), mask=valid_g)
+
+
+def quantize_prefill(x: torch.Tensor, gated: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+    """BF16 x [M, K], or (`gated`) SiLU(gate) * up of x = [M, gate | up], in E4M3 with swizzled E8M0 scales: `Mxfp8Linear`'s
+    `prequantized`."""
+    m, k = x.shape[0], x.shape[1] // (2 if gated else 1)
+    assert k % 128 == 0 and x.stride(1) == 1
+    rows = triton.cdiv(m, 128) * 128  # the padding rows' scales are zeros
+    q = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
+    s = torch.empty((rows * (k // 32),), dtype=torch.uint8, device=x.device)
+    block = min(32, triton.next_power_of_2(k // 32))
+    _prefill_mxfp8_kernel[(rows, triton.cdiv(k // 32, block))](x, q, s, m, K=k, stride_x=x.stride(0), BLOCK_G=block, GATED=gated,
+                                                               num_warps=4)
+    return q, s.view(torch.float8_e8m0fnu)
+
+
+@triton.jit
 def _mxfp8_bf16_small_m_dot_kernel(
     X, W, WS, Y,
     stride_x, stride_w, stride_ws, stride_y,
