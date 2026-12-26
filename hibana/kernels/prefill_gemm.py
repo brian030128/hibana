@@ -20,10 +20,13 @@ from functools import lru_cache
 
 import torch
 
-# Per SM major (12: GB10 SM120, 11: Thor SM110): (out_features, in_features) -> (fewest rows, tactic).
+# Per SM major (12: GB10 SM120, 11: Thor SM110): (out_features, in_features) -> (fewest rows, tactic), or several of these,
+# most rows first.
 TACTICS = {
     12: {(34816, 5120): (1024, 24), (5120, 17408): (1536, 25),
-         (6656, 19968): (2048, 24)},  # Muse Glimmer's down: 2.13 -> 1.74 ms at 2,048 rows
+         # Muse Glimmer's down (2,048 rows: 2.15 -> 1.69 ms; 1,024: 0.96 -> 0.79; 512: 0.56 -> 0.50; 256: 0.48 -> 0.41)
+         # and its q | gate
+         (6656, 19968): ((1537, 24), (769, 20), (385, 22), (65, 15)), (8192, 6656): (1536, 24)},
     11: {(34816, 5120): (1024, 28), (5120, 17408): (2048, 2)},
 }
 # Per SM major: (out_features, in_features) of an FP8 linear at FP8_ROWS rows -> cuBLASLt enumeration index.
@@ -46,7 +49,10 @@ def _sm_major(device_index: int | None = 0) -> int:
 def tactic(m: int, n: int, k: int, device: torch.device) -> int | None:
     """The tactic for an [m, k] x [k, n] FP4 GEMM, or None for FlashInfer's default."""
     rule = TACTICS.get(_sm_major(device.index), {}).get((n, k))
-    return rule[1] if rule is not None and m >= rule[0] else None
+    if rule is None:
+        return None
+    steps = rule if isinstance(rule[0], tuple) else (rule,)
+    return next((chosen for rows, chosen in steps if m >= rows), None)
 
 
 @lru_cache(maxsize=None)

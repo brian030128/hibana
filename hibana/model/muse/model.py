@@ -19,7 +19,7 @@ from hibana.kernels.inkling_prefill import softcap
 from hibana.kernels.muse import sandwich
 from hibana.model.mlp import Mlp
 from hibana.model.muse import config as c
-from hibana.model.muse import mixed
+from hibana.model.muse import mixed, prefill
 from hibana.model.muse.attention import Attention, Layout, PackedRows, PrefillPlans
 from hibana.model.muse.linear import PackedLinear, compile_kernels
 from hibana.model.rope import PartialRotary
@@ -63,12 +63,15 @@ class Layer:
         self.attn = Attention(w, f"{p}.self_attn", index, device, cos_sin)
         self.mlp = mixed.Mlp(w, f"{p}.mlp", device) if isinstance(w, mixed.Folder) else Mlp(w, f"{p}.mlp", device, c.INTERMEDIATE_SIZE)
 
-    def forward(self, x: torch.Tensor, hidden: torch.Tensor, following: torch.Tensor, positions: torch.Tensor, layout: Layout | None,
-                kv_pool) -> torch.Tensor:
+    def forward(self, x, hidden: torch.Tensor, following: torch.Tensor, positions: torch.Tensor, layout: Layout | None, kv_pool, chunk: bool, into):
         """x: the normalized input of this layer; hidden: the stream, updated in place. -> the stream normalized with the
-        weight `following`, the next layer's input."""
-        x = sandwich(self.attn.forward(x, positions, layout, kv_pool), hidden, self.post_attention, self.pre_mlp, c.POST_NORM_EPS, c.RMS_NORM_EPS)
-        return sandwich(self.mlp(x), hidden, self.post_mlp, following, c.POST_NORM_EPS, c.RMS_NORM_EPS)
+        weight `following`, the next layer's input, in the format `into` (`kernels.muse.sandwich`)."""
+        eps = c.POST_NORM_EPS, c.RMS_NORM_EPS
+        # a chunk's norms quantize for the products that read them
+        mlp = self.mlp.into if chunk else None
+        x = sandwich(self.attn.forward(x, positions, layout, kv_pool), hidden, self.post_attention, self.pre_mlp, *eps, mlp)
+        x = self.mlp(x) if mlp is None else self.mlp(None, prequantized=x)
+        return sandwich(x, hidden, self.post_mlp, following, *eps, into)
 
 
 class Muse:
@@ -162,12 +165,13 @@ class Muse:
         out: dict = {"input_ids": input_ids, "positions": ctx.positions}
         if capture:
             out["embed"], out["layers"] = hidden.clone(), []
-        x = sandwich(None, hidden, None, self.layers[0].input_norm, 0.0, c.RMS_NORM_EPS)
-        for layer in self.layers:
-            last = layer.index + 1 == c.NUM_LAYERS
+        chunk = ctx.mode == "prefill" and hidden.shape[0] > prefill.MIN_ROWS
+        inputs = [(layer.input_norm, layer.attn.into if chunk else None) for layer in self.layers] + [(self.final_norm, None)]
+        x = sandwich(None, hidden, None, inputs[0][0], 0.0, c.RMS_NORM_EPS, inputs[0][1])
+        for layer, (norm, into) in zip(self.layers, inputs[1:]):
             if layer.index == ctx.feature_request.queries:
                 layer.attn.tap = (out.setdefault("features", {}), ctx.mode == "verify")
-            x = layer.forward(x, hidden, self.final_norm if last else self.layers[layer.index + 1].input_norm, ctx.positions, layout, ctx.kv_pool)
+            x = layer.forward(x, hidden, norm, ctx.positions, layout, ctx.kv_pool, chunk, into)
             if layer.index in ctx.feature_request.layers:  # a draft reads its tapped layers' outputs
                 out.setdefault("features", {})[layer.index] = hidden.clone()
             if capture:
@@ -182,7 +186,7 @@ class Muse:
     @torch.inference_mode()
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
         # cap tanh(m x / cap) as m times a softcap at cap / m
-        return softcap(self.lm_head(hidden), c.VOCAB_SIZE, c.LOGIT_SOFTCAP / c.LOGIT_MULTIPLIER).mul_(c.LOGIT_MULTIPLIER)
+        return softcap(self.lm_head(hidden), c.VOCAB_SIZE, c.LOGIT_SOFTCAP / c.LOGIT_MULTIPLIER, c.LOGIT_MULTIPLIER)
 
     @torch.inference_mode()
     def head_logits(self, hidden: torch.Tensor) -> torch.Tensor:

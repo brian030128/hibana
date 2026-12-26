@@ -13,9 +13,9 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from hibana.engine.config import current
-from hibana.kernels import fp4, ops, w3
+from hibana.kernels import fp4, w3
 from hibana.kernels.flashnext_fused import silu_mul_quant_groups
-from hibana.kernels.muse import row_dots
+from hibana.kernels.muse import row_dots, silu_mul
 from hibana.model.muse import prefill
 from hibana.model.muse.config import INTERMEDIATE_SIZE
 from hibana.model.muse.linear import PackedLinear
@@ -87,7 +87,8 @@ class ThreeBit:
 
 
 class Stacked:
-    """Projections of one input in formats of their own, their outputs side by side; 3-bit or FP8 neighbours are one product."""
+    """Projections of one input in formats of their own; 3-bit or FP8 neighbours are one product. Returns the products'
+    outputs, which `columns` splits by projection: side by side in one tensor they were a copy of every one of them."""
 
     def __init__(self, parts):
         self.parts = []
@@ -99,8 +100,19 @@ class Stacked:
             self.parts.append(part)
         self.bytes = sum(p.bytes for p in self.parts)
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        return self.parts[0](x) if len(self.parts) == 1 else torch.cat([p(x) for p in self.parts], -1)
+    def __call__(self, x: torch.Tensor) -> list[torch.Tensor]:
+        return [p(x) for p in self.parts]
+
+
+def columns(out: torch.Tensor | list[torch.Tensor], widths: list[int]) -> list[torch.Tensor]:
+    """The projections of `widths` columns, in order, as views of a product's output or of `Stacked`'s."""
+    parts, views, at = [out] if isinstance(out, torch.Tensor) else list(out), [], 0
+    for width in widths:
+        if at == parts[0].shape[1]:
+            parts, at = parts[1:], 0
+        views.append(parts[0][:, at:at + width])
+        at += width
+    return views
 
 
 class ShortHead:
@@ -158,11 +170,13 @@ class Mlp:
         kind = current().muse_prefill
         self.wide = (None if kind == "exact" else prefill.Fp8Mlp(w, prefix, device) if kind == "fp8"
                      else prefill.fp4_mlp(w, prefix, device, INTERMEDIATE_SIZE))
+        self.into = None if self.wide is None else self.wide.into
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        if self.wide is not None and x.shape[0] > w3.MAX_ROWS:
-            return self.wide(x)
-        gate_up = self.gate_up(x)
+    def __call__(self, x: torch.Tensor | None, prequantized: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
+        """x BF16, or None with `prequantized`: a prefill chunk in the format `into`."""
+        if prequantized is not None:
+            return self.wide(None, prequantized=prequantized)
+        gate, up = columns(self.gate_up(x), [INTERMEDIATE_SIZE] * 2)
         if isinstance(self.down, ThreeBit):
-            return self.down(*silu_mul_quant_groups(gate_up, torch_chain=True))
-        return self.down(ops.silu_and_mul(gate_up))
+            return self.down(*silu_mul_quant_groups(gate, torch_chain=True, up=up))
+        return self.down(silu_mul(gate, up))

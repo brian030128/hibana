@@ -261,8 +261,8 @@ def window_indices(indptr: torch.Tensor, indices: torch.Tensor, row_len: torch.T
     out = torch.empty_like(indices)
     out_window = torch.empty(out_pages.shape, dtype=torch.int32, device=out_pages.device)
     seqs = row_len.shape[0] // steps
-    block = 256
-    _window_indices[(seqs, triton.cdiv(window + WINDOW_BLOCK_N + MAX_STEPS, block))](
+    block, most = 256, max(steps, MAX_STEPS)  # a copied draft's round verifies more rows than `attention` takes at once
+    _window_indices[(seqs, triton.cdiv(window + WINDOW_BLOCK_N + most, block))](
         indptr, indices, row_len, window_map, out, out_pages.contiguous(), out_window, steps, window, BLOCK=block,
-        KEY_BLOCK=WINDOW_BLOCK_N, STEPS_P2=triton.next_power_of_2(MAX_STEPS))
+        KEY_BLOCK=WINDOW_BLOCK_N, STEPS_P2=triton.next_power_of_2(most))
     return out, out_window

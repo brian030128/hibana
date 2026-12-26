@@ -51,12 +51,13 @@ def free(ex) -> tuple[int, int, int, int]:
     return (ex.kv_pool.free_count, ex.kv_pool.sliding.free_count, ex.state_pool.free_count, len(ex.spec.proposer.free_slots))
 
 
-@pytest.mark.parametrize("rows", [1, 16, 17, 65, 1100])  # each tile, and an input split into pieces
-def test_packed_linear_matches_the_dequantized_product(rows):
+@pytest.mark.parametrize("rows, n", [*((rows, (192, 64)) for rows in (1, 16, 17, 65, 1100)),  # each tile, and an input split into pieces
+                                     *((rows, (4096, 4000)) for rows in (16, 32, 41, 64))])  # kernels/fp4.py's tilings
+def test_packed_linear_matches_the_dequantized_product(rows, n):
     from hibana.model.muse.linear import PackedLinear
     from hibana.weights.modelopt import unpack_fp4
     gen = torch.Generator(device="cuda").manual_seed(rows)
-    n, k = (192, 64), 6656  # two projections stacked, padded to a multiple of 128 rows
+    k, padded = 6656, -(-sum(n, 16) // 128) * 128  # two projections stacked, padded to a multiple of 128 rows
     tensors = {"b.weight_scale_2": torch.tensor(0.01), "a.weight_scale_2": torch.tensor(0.01)}
     for name, out in zip("ab", n):
         tensors[f"{name}.weight"] = torch.randint(0, 256, (out + 8, k // 2), dtype=torch.uint8, generator=gen, device="cuda")
@@ -65,7 +66,7 @@ def test_packed_linear_matches_the_dequantized_product(rows):
     x = torch.randn(rows, k, generator=gen, device="cuda").bfloat16()
     want = x.double() @ torch.cat([unpack_fp4(tensors[f"{p}.weight"], tensors[f"{p}.weight_scale"]) for p in "ab"]).double().T * 0.01
     out = lin(x)
-    assert out.shape == (rows, 384) and not out[:, want.shape[1]:].any()
+    assert out.shape == (rows, padded) and not out[:, want.shape[1]:].any()
     assert (out[:, :want.shape[1]].double() - want).norm() / want.norm() < 3e-3  # BF16's rounding is 1.7e-3
     assert torch.equal(out[-1:], lin(x[-1:]))  # a row's bits do not depend on its company
 
@@ -82,6 +83,20 @@ def test_short_head_scores_its_shortlist_with_the_bf16_rows():
     assert logits.shape == want.shape and torch.equal(logits.argmax(-1), want.argmax(-1))
     assert ((logits == want).sum(-1) >= head.RESCORE).all()
     assert torch.equal(values, want.gather(-1, ids)) and torch.equal(ids[:, 0], want.argmax(-1))
+
+
+@pytest.mark.parametrize("steps", [16, 48])  # a drafted block's rows, a copied draft's (HIBANA_SPEC_LOOKUP)
+@torch.inference_mode()
+def test_window_indices_map_every_row_of_a_block(steps):
+    from hibana.kernels.inkling_attention import window_indices
+    n, window = 3000, 2048
+    pages = torch.randperm(n, device="cuda").to(torch.int32)
+    window_map = torch.randperm(n, device="cuda").to(torch.int32)
+    row_len = torch.arange(n - steps + 1, n + 1, device="cuda", dtype=torch.int32)
+    out, own = window_indices(torch.tensor([0, n], device="cuda", dtype=torch.int32), pages, row_len, steps, window_map, window, pages[-steps:])
+    first = n - steps + 1 - window
+    assert torch.equal(own, window_map[pages[-steps:].long()])
+    assert torch.equal(out[first:], window_map[pages[first:].long()])
 
 
 @pytest.mark.parametrize("lengths", [(16, 4, 1, 8), (1, 1, 1), (5, 16, 2), (16,)])
@@ -135,6 +150,49 @@ def test_kernels_match_pytorch(rows):
     product = normal(rows, 9216).bfloat16() * 4  # the gate is a slice of the fused projection
     x, gate = normal(rows, 4096).bfloat16(), product[:, -4096:]
     close(gated(x, gate), (x.double() * torch.sigmoid(gate.double())).bfloat16())
+
+
+@pytest.mark.parametrize("rows", [150, 2048])
+def test_chunk_norms_and_gate_quantize_as_separate_launches_do(rows):
+    """The bytes the products read are those of the BF16 norm or gate and its quantizer, the scales' padding included."""
+    from hibana.kernels.muse import gated, sandwich
+    from hibana.kernels.mxfp8 import quantize_prefill
+    from hibana.kernels.nvfp4_quant import nvfp4_quantize
+    gen = torch.Generator(device="cuda").manual_seed(rows)
+    normal = lambda *shape: torch.randn(*shape, device="cuda", generator=gen, dtype=torch.bfloat16)  # noqa: E731
+    same = lambda a, b: all(torch.equal(x.view(-1).view(torch.uint8), y.view(-1).view(torch.uint8)) for x, y in zip(a, b))  # noqa: E731
+    y, stream, gain = normal(rows, c.HIDDEN_SIZE), normal(rows, c.HIDDEN_SIZE), torch.tensor(8.0, device="cuda")
+    y[1] = 0
+    post, following = normal(c.HIDDEN_SIZE).float(), normal(c.HIDDEN_SIZE).float()
+    following[:64] = 0
+    norm = lambda into: sandwich(y, stream.clone(), post, following, c.POST_NORM_EPS, c.RMS_NORM_EPS, into)  # noqa: E731
+    assert same(norm("mxfp8"), quantize_prefill(norm(None)))
+    fused = [t.clone() for t in norm(gain)]  # the scale buffer is shared by shape
+    assert same(fused, nvfp4_quantize(norm(None), gain))
+    x, gate = normal(rows, 4096), normal(rows, 4096)
+    assert same(gated(x, gate, "mxfp8"), quantize_prefill(gated(x, gate)))
+
+
+@pytest.mark.parametrize("counts, lengths", [([5, 200], [5, 3000]), ([150], [150]), ([130], [2100])])
+def test_chunk_attention_matches_pytorch(counts, lengths):
+    """Sequences of their own lengths on scattered pages, each row up to its own key, the queries rounded to E4M3."""
+    from hibana.kernels.muse import attention_blocks, chunk_attention
+    from hibana.model.muse.attention import SCALE, reference
+    gen = torch.Generator(device="cuda").manual_seed(len(counts))
+    normal = lambda *shape: torch.randn(*shape, device="cuda", generator=gen)  # noqa: E731
+    unit = lambda x: x / x.square().mean(-1, keepdim=True).sqrt()  # noqa: E731
+    k, v = (x.to(torch.float8_e4m3fn) for x in (unit(normal(4000, 1, 2, 128)), normal(4000, 1, 2, 128)))
+    q = unit(normal(sum(counts), 32, 128)).to(torch.bfloat16)
+    pages = torch.randperm(4000, device="cuda", generator=gen)[:sum(lengths)].int()
+    out = chunk_attention(q, (k, v), pages, torch.tensor(attention_blocks(counts, lengths), dtype=torch.int32, device="cuda"), SCALE)
+    q = (q.float() * 32).to(torch.float8_e4m3fn).float() / 32
+    row = key = 0
+    for n, length in zip(counts, lengths):
+        own = pages[key:key + length].long()
+        padded = torch.cat([torch.zeros(length - n, 32, 128, device="cuda"), q[row:row + n]])
+        want = reference(padded, k[own, 0].float(), v[own, 0].float(), None)[-n:]
+        assert (out[row:row + n].float() - want).norm() / want.norm() < 0.005
+        row, key = row + n, key + length
 
 
 @pytest.mark.parametrize("graphs, batch", [(True, 1), (False, 3), (True, 3), (True, 4)])

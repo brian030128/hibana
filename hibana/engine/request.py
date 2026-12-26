@@ -58,6 +58,8 @@ class Request(RequestState):
     spec_emitted: int = 0  # outputs actually emitted by verify rounds (excludes prefill)
     spec_rate: tuple[float, float] | None = None  # adaptive depth (engine/depth.AcceptanceDepth): moving accepted / tested drafts
     spec_relaxed: int = 0  # emitted draft tokens accepted by the relaxed rule rather than as the argmax
+    lookup_ids: object = None  # HIBANA_SPEC_LOOKUP: the prompt and the reply so far as an array, and how much of it is filled
+    lookup_len: int = 0
     # opt-in trace sink (engine/traces.py): per-round records while recording, else None
     trace_rounds: list[dict] | None = None
     # constrained output (engine/grammar.py): the request's position in its grammar, None when unconstrained

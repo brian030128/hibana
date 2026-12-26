@@ -275,10 +275,11 @@ class RowBudget:
     at the captured row total that maximizes the rule, so a confident request verifies deep and an unsure one shallow.
     One scored round in `EXPLORE` verifies every draft, so deep positions keep being tested.
 
-    Sampled batches verify one depth chosen before drafting (`choose`) from the drafts' survival per position over past
-    rounds (accepted / tested; an untested position is not a rejection; greedy and sampled kept apart), so rejection
-    sampling stays exact; greedy batches with a constrained request verify every request at the cap. A depth chosen
-    from scores reads only the drafts before each position. Until the costs are measured every round verifies the cap."""
+    A batch with a sampled request verifies each draft whose survival reaches a floor fixed before the block is drafted:
+    rate * the bucket's mean cost of a row. Whether draft j is verified then depends on the drafts before it only (S_ij
+    never reads y_ij), a stopping rule, so rejection sampling stays exact; the joint rule above would let y_ij decide
+    through the drafts after it. Batches with a constrained request verify every request at the cap, as does every round
+    until the costs are measured."""
 
     depths = None
     EXPLORE = 16
@@ -299,7 +300,7 @@ class RowBudget:
         self._fit: dict[tuple[int, bool], tuple[float, float]] = {}
         self.rate: dict[tuple[int, bool], float] = {}  # (bucket, sampled) -> achieved tokens per ms
         self.survival = {s: ([prior * prior_weight] * cap, [prior_weight] * cap) for s in (False, True)}
-        self.shift = [0.0] * cap
+        self.shifts = {s: [0.0] * cap for s in (False, True)}  # greedy and sampled requests
         self.chosen: Counter = Counter()  # (bucket, depth) -> one-depth rounds (sampled or constrained) at that depth
         self.chosen_rows: Counter = Counter()  # (bucket, rows) -> scored rounds that verified that many rows
         self._scored = 0
@@ -328,31 +329,23 @@ class RowBudget:
         """The rows a bucket's full verification takes: every request at the cap."""
         return self.rows(bucket, bucket, self.caps[bucket])
 
-    def expected_tokens(self, depth: int, sampled: bool = False) -> float:
-        """Tokens a request emits per round at `depth` from past rounds: 1 + sum_{j<=depth} P(at least j accepted)."""
-        accepted, tested = self.survival[sampled]
-        tokens, survive = 1.0, 1.0
-        for j in range(depth):
-            survive *= accepted[j] / tested[j]
-            tokens += survive
-        return tokens
-
     def choose(self, requests) -> int:
-        """Before drafting: the depth to draft. A greedy batch drafts to the bucket's cap, scored and allotted
-        after; a sampled one verifies one depth from past rounds. Idempotent: the executor asks
-        too (a depth of 0 would decode plainly; this policy never returns one)."""
+        """Before drafting: the depth to draft, the bucket's cap (the drafts are scored and allotted after). Idempotent:
+        the executor asks too (a depth of 0 would decode plainly; this policy never returns one)."""
         self._round = None
-        b = len(requests)
-        bucket = graph_set.pick(self.sizes, b)
-        cap = self.caps[bucket]
-        if not self.costs or all(r.params.greedy for r in requests):
-            return cap
-        return max((d for d in self.candidates if d <= cap), key=lambda d: b * self.expected_tokens(d, True)
-                   / self.cost(bucket, self.rows(bucket, b, d), True))
+        return self.caps[graph_set.pick(self.sizes, len(requests))]
 
-    def allot(self, requests, acceptance, depth: int) -> tuple[list[int], int]:
+    def floor(self, bucket: int) -> float:
+        """The survival a sampled batch's drafts need: tokens per ms * a row's mean ms, from past rounds alone."""
+        full, rate = self.full_rows(bucket), self.rate.get((bucket, True))
+        if rate is None:
+            return 0.0
+        return rate * max(0.0, self.costs[bucket, full] - self.costs[bucket, bucket]) / (full - bucket)
+
+    def allot(self, requests, acceptance, depth: int, copies: dict | None = None) -> tuple[list[int], int]:
         """After drafting `depth`: each request's limit and the rows the round verifies (acceptance None: every request
-        at `depth`, as for sampled or constrained batches)."""
+        at `depth`, as for constrained batches). `copies` {request i: probabilities} replaces the scores of a request
+        whose drafts are not the drafter's (`Lookup`), as many as they are."""
         b = len(requests)
         bucket = graph_set.pick(self.sizes, b)
         depth = min(depth, self.caps[bucket])
@@ -360,13 +353,26 @@ class RowBudget:
             if acceptance is None:
                 self.chosen[bucket, depth] += 1
             return [depth] * b, self.rows(bucket, b, depth)
-        shift = torch.tensor(self.shift[:depth], device=acceptance.device)
+        shift = torch.tensor([self.shifts[not r.params.greedy][:depth] for r in requests], device=acceptance.device)
         q = torch.sigmoid(torch.logit(acceptance[:, :depth].float().clamp(1e-6, 1 - 1e-6)) + shift)
         rows_q = q.tolist()  # one wait for the draft
         self._round = {id(r): row for r, row in zip(requests, rows_q)}
+        for i, row in (copies or {}).items():
+            rows_q[i] = row
         self._scored += 1
         if self._scored % self.EXPLORE == 0:
             return [depth] * b, self.rows(bucket, b, depth)
+        if any(not r.params.greedy for r in requests):
+            floor, limits = self.floor(bucket), []
+            for row in rows_q:
+                run, n = 1.0, 0
+                while n < len(row) and (run := run * row[n]) >= floor:
+                    n += 1
+                limits.append(max(n, 1))
+            needed = sum(limits) + bucket
+            rows = next(r for r in self.budgets[bucket] if r >= needed)
+            self.chosen_rows[bucket, rows] += 1
+            return limits, rows
         rate = self.rate.get((bucket, False))
         value = lambda tokens, rows: tokens / self.cost(bucket, rows) if rate is None else tokens - rate * self.cost(bucket, rows)  # noqa: E731
         survival = []
@@ -402,7 +408,7 @@ class RowBudget:
                                      for b in sorted({b for b, _ in counts})}
         return {"acceptance": [round(a / t, 3) for a, t in zip(*self.survival[False])],
                 "sampled_acceptance": [round(a / t, 3) for a, t in zip(*self.survival[True])],
-                "shift": [round(v, 2) for v in self.shift],
+                "shift": [round(v, 2) for v in self.shifts[False]], "sampled_shift": [round(v, 2) for v in self.shifts[True]],
                 "tokens_per_ms": {label(b, s): round(v, 3) for (b, s), v in self.rate.items()},
                 "overhead_ms": {label(b, s): round(v, 3) for (b, s), v in self.overhead.items()},
                 "depths": per_bucket(self.chosen), "rows": per_bucket(self.chosen_rows)}
@@ -423,7 +429,8 @@ class RowBudget:
             return
         for j in range(min(accepted + 1, depth, len(row))):
             outcome = 1.0 if accepted > j else 0.0
-            self.shift[j] = max(-limit, min(limit, self.shift[j] + rate * (outcome - row[j])))
+            shift = self.shifts[sampled]
+            shift[j] = max(-limit, min(limit, shift[j] + rate * (outcome - row[j])))
 
     def observe_round(self, batch: int, rows: int, ms: float, tokens: int | None = None, *, sampled: bool = False,
                       keep: float = 0.95, weight: float = 0.05) -> None:

@@ -7,12 +7,13 @@ from hibana.engine import graph_set
 class FeedbackGraphs:
     def __init__(self, proposer):
         self.proposer = proposer
+        self.rows = proposer.k + 1 + proposer.copied  # the most a round commits
         self.pool = torch.cuda.graph_pool_handle()
-        self.features = {lid: torch.zeros((proposer.k + 1, proposer.model.feature_width), dtype=torch.bfloat16,
+        self.features = {lid: torch.zeros((self.rows, proposer.model.feature_width), dtype=torch.bfloat16,
                                           device=proposer.context.device)
                          for lid in proposer.model.features}
         # the target's final norm rows, for a draft that taps it
-        self.norm = (torch.zeros((proposer.k + 1, proposer.model.feature_width), dtype=torch.bfloat16, device=proposer.context.device)
+        self.norm = (torch.zeros((self.rows, proposer.model.feature_width), dtype=torch.bfloat16, device=proposer.context.device)
                      if getattr(proposer, 'final_norm', False) else None)
         self.metadata = torch.zeros(2, dtype=torch.int64, device=proposer.context.device)
         self.graphs, self.steps = {}, {}
@@ -24,7 +25,7 @@ class FeedbackGraphs:
 
     def capture(self, log=None):
         p = self.proposer
-        for count in range(1, min(p.k + 1, p.window) + 1):
+        for count in range(1, min(self.rows, p.window) + 1):
             # These are graph inputs, allocated outside the private graph pool.
             # Retain their storage for the lifetime of each captured graph.
             steps = self.steps[count] = torch.arange(count, dtype=torch.int64, device=p.context.device)

@@ -215,7 +215,7 @@ class AcceptGraphs:
             hp[:, :3] = 1.0  # padded rows: a valid law, never read
             hr.zero_()
             for i, (r, o) in enumerate(zip(reqs, sampling_rng.offsets(reqs, sampling_rng.VERIFY))):
-                p = r.params
+                p = spec.rule(i, r)
                 hp[i, 0], hp[i, 1], hp[i, 2] = max(p.temperature, 1e-6), float(p.top_k if p.top_k > 0 else 0), p.top_p
                 hp[i, 7] = float(p.min_p)
                 if p.relaxed:
@@ -254,8 +254,9 @@ class AcceptGraphs:
             if not r.params.ignore_eos:
                 for m, tok in enumerate(r.params.stop_token_ids):
                     host_meta[i, 3 + m] = tok
-            if any_relaxed and r.params.relaxed:
-                host_relax[0, i], host_relax[1, i] = float(r.params.accept_top_k), float(r.params.accept_margin)
+            rule = spec.rule(i, r)
+            if any_relaxed and rule.relaxed:
+                host_relax[0, i], host_relax[1, i] = float(rule.accept_top_k), float(rule.accept_margin)
             elif any_relaxed:
                 host_relax[0, i] = 1.0  # the host rule's exact row inside a relaxed batch
         if size > b:

@@ -45,8 +45,8 @@ def run_rounds(ex, prompts, params, rounds, first_limits=None):
     policy = ex.spec.depth_policy
     allot = policy.allot
 
-    def forced(reqs, acceptance, depth):
-        limits, rows = allot(reqs, acceptance, depth)
+    def forced(reqs, acceptance, depth, copies=None):
+        limits, rows = allot(reqs, acceptance, depth, copies)
         if forced.first and first_limits is not None and acceptance is not None:
             bucket = graph_set.pick(policy.sizes, len(reqs))
             limits = list(first_limits)
@@ -109,12 +109,11 @@ def test_each_request_emits_the_full_rounds_tokens_cut_at_its_depth(runtime, lim
 
 
 @torch.inference_mode()
-def test_sampled_rounds_verify_one_depth_from_past_rounds(runtime):
+def test_a_sampled_request_stops_at_its_own_depth(runtime):
     ex, prompts = runtime
-    policy = ex.spec.depth_policy
-    before = sum(policy.chosen.values())  # one-depth rounds, counted in allot
     params = [SamplingParams(max_new_tokens=256, ignore_eos=True, temperature=0.7, top_k=20, top_p=0.95, seed=i)
               for i in range(3)]
-    prefilled, _, outputs, _ = run_rounds(ex, prompts[:3], params, 3)
-    assert sum(policy.chosen.values()) == before + 3
+    limits = (15, 2, 1)
+    prefilled, cut, outputs, _ = run_rounds(ex, prompts[:3], params, 3, first_limits=limits)
+    assert all(1 <= len(c) - len(p) <= n + 1 for c, p, n in zip(cut, prefilled, limits))
     assert all(len(o) - len(p) >= 3 for o, p in zip(outputs, prefilled))

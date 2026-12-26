@@ -54,7 +54,8 @@ unmeasured.
 
 - **Weight-only products** (attention projections, head, the draft) run on FlashInfer's CuTe DSL BF16 x NVFP4 GEMM. Its
   tiles give the same bits, so `model/muse/linear.py` picks the fastest for the row count: 16 x 64 up to 16 rows, 32 x 64
-  up to 64, 64 x 128 beyond. Prefill splits a chunk's products into pieces of at most 1,024 rows, 512 for the draft's
+  up to 64, 64 x 128 beyond. Up to 64 rows most shapes take `kernels/fp4.py` instead, with a tiling per shape and row count:
+  the same bits, but from 49 rows the products with 19,968 and 33,280 inputs add up in three parts (the same error). Prefill splits a chunk's products into pieces of at most 1,024 rows, 512 for the draft's
   input projection (`PRODUCT_ROWS`): whole, their activations fall out of the L2 cache and take 1.6 to 1.9 times as long.
 - **FFN products** of up to 128 rows take a 64 x 64 tile, bit-identical to the default one; prefill uses the fused
   gate/up kernel (`kernels/mlp_fusion.py`) and a swept tactic for the down projection.
@@ -93,6 +94,16 @@ up to 128 rows a verified row costs about 0.2 ms of an 80 to 90 ms forward, so v
 | Adaptive, up to 7 | 226.5 / 222.2 | 391.4 / 358.6 |
 | Adaptive, up to 11 | 228.1 / 214.6 | 372.9 / 344.7 |
 
+That table is the pinned release's. A mixed 3-bit checkpoint pays for rows in steps of 16 (4 requests, 4K cached tokens:
+61 ms at 16 rows, 69 at 32, 76 at 48, 82 at 64), so there it pays to verify fewer, and to copy. With
+`HIBANA_SPEC_POLICY=budget` and `HIBANA_SPEC_LOOKUP=47`, against a fixed 15 with the same relaxed acceptance (2:1.0,
+s 0.25), four requests, tokens/s by request: code x1.09 +- 0.05, replies that copy a file x1.30 +- 0.09, 8K retrieval
+and quoting x1.05 +- 0.06, math in nine languages x1.03 +- 0.04, sampled reasoning x0.99 +- 0.02. One request, copied drafts
+alone: a file x1.23 +- 0.07, 8K x1.20 +- 0.16, code x1.02 +- 0.01; with exact acceptance a file x1.27 +- 0.08, 8K
+x1.17 +- 0.11, 32K x1.14 +- 0.07. Those runs still relaxed copied drafts too. They are now accepted exactly:
+over 36 files to copy with one name changed (3:2.0), relaxed copying left 59 old names behind, exact copying 36, as many
+as without copying, at no loss of speed.
+
 Past its 2,048-token window the draft reads the pages the target attends to most (HiDraft,
 [operations](operations.md#settings)), ranked by the queries and keys of layer 27, the middle full layer. Its pages go to
 `draft-pages/` under this target's SSD directory although the SSD tier is off. `HIBANA_HIDRAFT=0` keeps the window.
@@ -125,18 +136,20 @@ Two settings, both off by default, replace a round's reads outside the 52 layers
 
 `HIBANA_MUSE_WEIGHTS=DIR` serves the BF16 checkpoint, or one whose projections are each 3-bit, NVFP4, FP8 or BF16, in place
 of the pinned release. The 3-bit kernel is bound by its FP32 group scales at 119 TFLOP/s, so a prefill chunk runs at about
-half the pinned release's speed. `HIBANA_MUSE_PREFILL` gives calls of more than 128 rows second copies of the weights; it is
-`exact` (none) by default, and the others change the logits of the prompt. One GB10, a mixed 3-bit checkpoint, KL
-and top-1 agreement against its own `exact` prefill over eight texts of 2,048 tokens:
+half the pinned release's speed. `HIBANA_MUSE_PREFILL` gives calls of more than 64 rows second copies of the weights; it is
+`exact` (none) by default, and the others change the logits of the prompt. With `HIBANA_KV_FORMAT=fp8` such a call's full
+layers also run [their own attention kernel](../hibana/kernels/csrc/muse_attn.cu), which rounds the queries to FP8. One
+GB10, a mixed 3-bit checkpoint, FP8 K/V (NVFP4 for `exact`'s speed), KL and top-1 agreement against its own `exact` prefill
+over eight texts of 2,048 tokens:
 
 | Setting | Formats | 32K prompt, tok/s | Extra memory | KL | Same top token |
 |---|---|---|---|---|---|
 | `exact` | the checkpoint's | 1,402 | 0 | reference | reference |
-| `fp8` | MXFP8 on both sides | 2,197 | 24.9 GiB | 0.024 | 97.0% |
-| `fp4` | MXFP8 attention, NVFP4 MLPs on both sides | 3,215 | 15.2 GiB | 0.050 | 94.7% |
+| `fp8` | MXFP8 on both sides | 2,390 | 24.9 GiB | 0.028 | 96.9% |
+| `fp4` | NVFP4 on both sides for q, the gate and the MLPs, MXFP8 for k, v and o | 3,910 | 13.9 GiB | 0.055 | 94.5% |
 
-The pinned release reads the same prompt at 2,719 tok/s. There `fp8` and `fp4` give its attention MXFP8 copies (4.4 GiB,
-3,201 tok/s). `fp4` encodes its copies at every start, about 75 s.
+The pinned release reads the same prompt at 2,719 tok/s. There the settings copy its attention alone: `fp4`
+reads 4,010 tok/s with FP8 K/V. The copies are encoded at every start, which then takes about 30 s instead of 7.
 
 ## Chat format
 

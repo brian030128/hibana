@@ -256,7 +256,7 @@ class RaggedVerifyGraphs:
             raise ValueError(f"HIBANA_SPEC_POLICY=budget is not supported on {spec.ex.target.name}: use fixed")
         self.spec, self.ex, self.device = spec, spec.ex, spec.device
         self.steps = spec.steps  # the widest sequence: the proposer's k + 1
-        self.max_context = spec.ex.max_context + spec.k
+        self.max_context = spec.ex.max_context + spec.steps - 1
         self.budgets = {b: tuple(sorted(rows)) for b, rows in budgets.items()}
         self.sizes = tuple(sorted(budgets))
         self._pool = torch.cuda.graph_pool_handle()

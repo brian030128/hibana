@@ -10,8 +10,10 @@ from safetensors import safe_open
 from hibana.engine.config import current
 from hibana.kernels import w3
 from hibana.kernels.flashnext_fused import silu_mul_quant_groups
+from hibana.kernels.mxfp8 import Mxfp8Linear, quantize_prefill
 from hibana.model.muse.linear import PackedLinear
 from hibana.model.muse.mixed import Dense, ShortHead, ThreeBit
+from hibana.model.muse.prefill import MIN_ROWS
 from hibana.model.parallel_draft import ParallelDraftModel
 from hibana.weights.modelopt import unpack_fp4
 
@@ -27,6 +29,8 @@ class _Tensors:
 
 
 class MuseDraftModel(ParallelDraftModel):
+    wide_fc = None  # an MXFP8 copy of the features' projection for prefill chunks (`HIBANA_MUSE_PREFILL`)
+
     def __init__(self, snapshot, target, max_context, *, precision="bf16"):
         if precision != "bf16":
             raise ValueError("Muse Glimmer's drafter serves its published NVFP4 weights; draft precision must be bf16")
@@ -50,6 +54,9 @@ class MuseDraftModel(ParallelDraftModel):
             if current().muse_draft != "nvfp4":
                 for name in [n for n in self.weights if n.endswith("_conv.kernel_projection.weight")]:
                     self.packed[name] = [ThreeBit(w3.pack(self.weights.pop(name), fit_scales=True))]
+            if current().muse_prefill != "exact":
+                get = lambda part: source.get_tensor(f"fc.{part}").to(self.device)  # noqa: E731
+                self.wide_fc = Mxfp8Linear.from_bf16(unpack_fp4(get("weight"), get("weight_scale")) * get("weight_scale_2").float())
             if current().muse_draft == "w3":
                 self._pack_three_bit(source, groups)
                 return
@@ -82,6 +89,8 @@ class MuseDraftModel(ParallelDraftModel):
         if name not in self.packed:
             return super()._linear(x, name)
         rows = x.reshape(-1, x.shape[-1]).contiguous()
+        if name == "fc.weight" and self.wide_fc is not None and len(rows) > MIN_ROWS:
+            return self.wide_fc(None, prequantized=quantize_prefill(rows))
         return torch.cat([part(rows) for part in self.packed[name]], -1).view(*x.shape[:-1], -1)
 
     def _queries_kv(self, x, prefix):

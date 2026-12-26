@@ -131,7 +131,7 @@ class EngineConfig:
     muse_weights: str | None = None           # HIBANA_MUSE_WEIGHTS: a directory of Muse Glimmer weights to serve instead of the pinned NVFP4 release (model/muse/mixed.py)
     muse_lm_head: str = "bf16"                # HIBANA_MUSE_LM_HEAD: how HIBANA_MUSE_WEIGHTS' BF16 lm_head is read: bf16 | w3 (a 3-bit copy scores every token, the BF16 rows its best 128 again)
     muse_draft: str = "nvfp4"                 # HIBANA_MUSE_DRAFT: Muse Glimmer's DFlash2 projections: nvfp4 (the checkpoint's) | w3-conv (3-bit copies of its BF16 convolution projections) | w3 (of all of them)
-    muse_prefill: str = "exact"               # HIBANA_MUSE_PREFILL: Muse Glimmer's prefill: exact, or from second copies: fp8 (MXFP8 on both sides) or fp4 (that for the attention, NVFP4 on both sides for the MLPs; model/muse/prefill.py)
+    muse_prefill: str = "exact"               # HIBANA_MUSE_PREFILL: Muse Glimmer's prefill: exact, or from second copies: fp8 (MXFP8 on both sides) or fp4 (that for k, v and o, NVFP4 on both sides for q, the gate and the MLPs; model/muse/prefill.py)
     w3_warning: str | None = None             # HIBANA_W3_WARNING: why the launcher serves without the profile's calibrated copies
     stable_numerics: bool = False             # HIBANA_STABLE_NUMERICS: M-invariant prefill kernels
     gdn_prefill: str = "auto"                 # HIBANA_GDN_PREFILL: auto (CuTe on SM12x), cute, triton
@@ -153,6 +153,7 @@ class EngineConfig:
     spec_step_cost: float = 0.0               # HIBANA_SPEC_STEP_COST: a drafted token's cost against a depth-1 round, for adaptive depth (engine/depth.py; 0: fixed)
     spec_adaptive_batch: int = 0              # HIBANA_SPEC_ADAPTIVE_BATCH: largest batch using AcceptanceDepth (0: AcceptanceDepth.ADAPTIVE_BATCH, 4)
     spec_policy: str = "fixed"                # HIBANA_SPEC_POLICY: fixed | budget (engine/depth.RowBudget: verified drafts from scores and measured costs)
+    spec_lookup: int = 0                      # HIBANA_SPEC_LOOKUP: tokens a round copies from the request's own text as drafts where its last ones recur (proposers/lookup.py; 0: off)
     draft_dir: str | None = None              # HIBANA_DRAFT
     hidraft: bool | None = None               # HIBANA_HIDRAFT: a sliding-window DFlash2 draft past its window reads the 64-token pages the target attends to most, packed before its last HIBANA_HIDRAFT_RECENT tokens (proposers/parallel.py; unset: where they apply, on one Spark; 1: required; 0: off)
     hidraft_budget: int = 0                   # HIBANA_HIDRAFT_BUDGET: context tokens such a draft reads, pages and recent tokens together (0: its trained window less one)
@@ -278,6 +279,7 @@ class EngineConfig:
             spec_step_cost=float(_str(e, "HIBANA_SPEC_STEP_COST") or 0.0),
             spec_adaptive_batch=_int(e, "HIBANA_SPEC_ADAPTIVE_BATCH", 0),
             spec_policy=_str(e, "HIBANA_SPEC_POLICY", "fixed"),
+            spec_lookup=_int(e, "HIBANA_SPEC_LOOKUP", 0),
             draft_dir=_str(e, "HIBANA_DRAFT"),
             hidraft=None if _str(e, "HIBANA_HIDRAFT") is None else _flag(e, "HIBANA_HIDRAFT"),
             hidraft_budget=_int(e, "HIBANA_HIDRAFT_BUDGET", 0),

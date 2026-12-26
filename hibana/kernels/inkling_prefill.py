@@ -1117,23 +1117,24 @@ def attention_raw(pq: torch.Tensor, q_scale: torch.Tensor, r_scale: torch.Tensor
 
 
 @triton.jit
-def _softcap(X, Y, stride, N: tl.constexpr, INV: tl.constexpr, CAP: tl.constexpr, BLOCK: tl.constexpr):
+def _softcap(X, Y, stride, N: tl.constexpr, INV: tl.constexpr, CAP: tl.constexpr, GAIN: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(1).to(tl.int64)
     cols = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = cols < N
     x = tl.load(X + row * stride + cols, live, other=0.0).to(tl.float32) * INV
     # libdevice's tanh flushes subnormal inputs to zero here; PyTorch's returns them, as tanh(x) = x there
-    tl.store(Y + row * N + cols, tl.where(tl.abs(x) < 1.1754943508222875e-38, x, libdevice.tanh(x)) * CAP, live)
+    y = tl.where(tl.abs(x) < 1.1754943508222875e-38, x, libdevice.tanh(x)) * CAP
+    tl.store(Y + row * N + cols, y * GAIN, live)
 
 
-def softcap(logits: torch.Tensor, n: int, cap: float) -> torch.Tensor:
-    """The head's BF16 logits [R, >= n] -> FP32 [R, n] = cap tanh(logits[:, :n] / cap), in one pass: the bits of
+def softcap(logits: torch.Tensor, n: int, cap: float, gain: float = 1.0) -> torch.Tensor:
+    """The head's BF16 logits [R, >= n] -> FP32 [R, n] = cap tanh(logits[:, :n] / cap), then times `gain`, in one pass: the bits of
     `torch.tanh(logits[:, :n].float() / cap) * cap` (PyTorch divides by a scalar as a product with its FP32
     reciprocal), which makes four passes over FP32 rows (128 rows: 0.66 ms a verify round against 3.41)."""
     rows = logits.shape[0]
     out = torch.empty((rows, n), dtype=torch.float32, device=logits.device)
     if rows:
         inv = float(torch.tensor(1.0, dtype=torch.float32) / torch.tensor(cap, dtype=torch.float32))
-        _softcap[(triton.cdiv(n, 4096), rows)](logits, out, logits.stride(0), N=n, INV=inv, CAP=cap, BLOCK=4096, num_warps=8,
+        _softcap[(triton.cdiv(n, 4096), rows)](logits, out, logits.stride(0), N=n, INV=inv, CAP=cap, GAIN=gain, BLOCK=4096, num_warps=8,
                                                enable_fp_fusion=False)
     return out

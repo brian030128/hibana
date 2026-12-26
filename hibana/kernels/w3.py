@@ -337,6 +337,8 @@ SPLITS: dict[tuple[int, int, int], int] = {  # (N, K, rows) -> splits
     (262144, 3072, 16): 1, (262144, 3072, 32): 1, (262144, 3072, 64): 1,
     # Muse Glimmer's gate or up; its other shapes are in WIDE
     (19968, 6656, 16): 1, (8192, 6656, 32): 1,
+    # 52 blocks by 5 are whole waves on 48 SMs: 402 us at 16 rows against 469 by 4
+    (6656, 33280, 16): 5, (6656, 33280, 32): 5,
 }
 SPLIT_TARGET = {16: 192, 32: 96, 64: 48}  # blocks (4 warps, 128 rows) a launch should reach before K stays whole
 
@@ -354,8 +356,8 @@ def splits_for(n: int, k: int, m: int = 16) -> int:
 # The wide kernel per (N, K) and row bucket (16: up to 16 rows, 32: 17-32, 48: 33-48, 64: 49-64, 128: more): (config, splits), config =
 # MT * 1000 + WM * 100 + WN * 10 + STAGES (csrc/w3_gemm.cu `wide`), or None for the narrow kernel. Fastest of the
 # compiled configurations and splits on GB10 with the weights cycled through more than L2 holds (the 128 bucket:
-# least total time over 80, 96, 112 and 128 rows). At 33-64 rows it is 2-10% faster than the narrow kernel on the
-# large matrices and 20-40% on the small ones; up to 32 rows the narrow kernel's weight stream wins,
+# least total time over 80, 96, 112 and 128 rows). Splits need not divide the chunks; those that fill whole waves of the
+# 48 SMs win. At 33-64 rows it is 2-10% faster than the narrow kernel on the large matrices and 20-40% on the small ones; up to 32 rows the narrow kernel's weight stream wins,
 # but on Muse's small matrices and its down projection (4-14% at 16 rows).
 WIDE: dict[tuple[int, int], dict[int, tuple[int, int] | None]] = {
     # the 27B: MLP gate_up, down; GDN in_qkv, in_z (and attention o), out; attention qkv; DFlash2 draft q, o
@@ -382,13 +384,16 @@ WIDE: dict[tuple[int, int], dict[int, tuple[int, int] | None]] = {
     (12288, 3072): {48: None, 64: (4142, 1), 128: (8144, 1)},
     (3072, 12288): {48: None, 64: (4142, 4), 128: (8144, 1)},
     (262144, 3072): {48: (3144, 1), 64: (4143, 1), 128: (8144, 1)},
-    # Muse Glimmer's MLP gate|up, gate or up, down; attention q|gate, q or gate, o (the 128 bucket is the untuned rule's)
-    (39936, 6656): {48: (3144, 1), 64: (2144, 1), 128: (8144, 1)},
+    # Muse Glimmer's MLP gate|up, gate or up, down; attention q|gate, q or gate, o; output; the draft's input (the 128 bucket
+    # is the untuned rule's)
+    (39936, 6656): {48: (2144, 1), 64: (2144, 1), 128: (8144, 1)},
     (19968, 6656): {48: (3143, 1), 64: (4143, 1), 128: (8144, 1)},
-    (6656, 19968): {16: (1125, 1), 32: (2144, 1), 48: (3143, 1), 64: (2144, 4), 128: (8144, 1)},
+    (6656, 19968): {16: (1125, 1), 32: (2144, 1), 48: (3143, 3), 64: (4143, 3), 128: (8144, 1)},
     (8192, 6656): {16: (1125, 1), 48: (3143, 1), 64: (4143, 1), 128: (8144, 1)},
-    (4096, 6656): {16: (1125, 4), 32: (2144, 2), 48: (3143, 2), 64: (2144, 4), 128: (8144, 2)},
+    (4096, 6656): {16: (2144, 3), 32: (2144, 3), 48: (3143, 3), 64: (4143, 3), 128: (8144, 2)},
     (6656, 4096): {16: (1125, 4), 32: (2144, 1), 48: (3143, 1), 64: (4143, 1), 128: (8144, 1)},
+    (202112, 6656): {48: (3144, 1), 64: (4142, 1), 128: (8144, 1)},
+    (6656, 33280): {48: (3143, 3), 64: (4143, 3), 128: (8144, 1)},
 }
 
 

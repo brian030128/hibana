@@ -12,7 +12,7 @@ import secrets
 
 import torch
 
-ROUND_STRIDE, DRAFT, VERIFY = 64, 0, 32
+ROUND_STRIDE, DRAFT, VERIFY = 128, 0, 32  # the verification draws at most 96: 95 drafts and the correction
 MAX_DEPTH = VERIFY - 1  # drafted tokens per round the offsets leave room for (the verification draws one more)
 
 

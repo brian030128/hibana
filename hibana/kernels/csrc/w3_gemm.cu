@@ -329,6 +329,9 @@ __device__ __forceinline__ void quant_groups_row(const __nv_bfloat16* __restrict
 // Per-(row, 32-group) E4M3 quantization of a BF16 [M, K] matrix: one block per row.
 __global__ void __launch_bounds__(256) quant_groups_kernel(const __nv_bfloat16* __restrict__ x, uint8_t* __restrict__ out,
                                                            float* __restrict__ scale, const int K) {
+  // the GEMM behind it may load its first weights while the producer of x still finishes
+  asm volatile("griddepcontrol.launch_dependents;");
+  asm volatile("griddepcontrol.wait;" ::: "memory");
   quant_groups_row(x, out, scale, K, blockIdx.x);
 }
 
@@ -425,7 +428,7 @@ __global__ void __launch_bounds__(WM * WN * 32, 1) w3_wide_kernel(
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int wm = warp / WN, wn = warp % WN;
   const int KC = K / kChunk, G = K / 32;
-  const int c_begin = blockIdx.y * chunks_per_split, c_end = c_begin + chunks_per_split;
+  const int c_begin = blockIdx.y * chunks_per_split, c_end = min(c_begin + chunks_per_split, KC);
   const int tiles = (M_all + BM - 1) / BM, row0 = (blockIdx.x % tiles) * BM, col_block = blockIdx.x / tiles;
   const int M = min(BM, M_all - row0);
   x += static_cast<size_t>(row0) * K;
@@ -611,7 +614,7 @@ void launch(torch::Tensor y, torch::Tensor ws, torch::Tensor counters, torch::Te
       reinterpret_cast<__nv_bfloat16*>(y.data_ptr()), static_cast<float*>(ws.data_ptr()), static_cast<int*>(counters.data_ptr()),
       static_cast<const uint8_t*>(x.data_ptr()), static_cast<const float*>(x_scale.data_ptr()), x_scale_stride,
       static_cast<const uint4*>(planes.data_ptr()), static_cast<const uint4*>(scales.data_ptr()),
-      static_cast<const float*>(row_scale.data_ptr()), lut_lo, lut_hi, M, N, K, (K / kChunk) / splits));
+      static_cast<const float*>(row_scale.data_ptr()), lut_lo, lut_hi, M, N, K, (K / kChunk + splits - 1) / splits));
 }
 
 }  // namespace wide
@@ -1455,8 +1458,8 @@ std::vector<torch::Tensor> quant_groups(torch::Tensor x) {
   TORCH_CHECK(K % 32 == 0 && M >= 1);
   auto out = torch::empty({M, K}, x.options().dtype(at::kFloat8_e4m3fn));
   auto scale = torch::empty({M, K / 32}, x.options().dtype(at::kFloat));
-  quant_groups_kernel<<<M, 256, 0, c10::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), static_cast<uint8_t*>(out.data_ptr()), static_cast<float*>(scale.data_ptr()), K);
+  C10_CUDA_CHECK(launch_dependent(quant_groups_kernel, dim3(M), dim3(256), 0,
+      reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), static_cast<uint8_t*>(out.data_ptr()), static_cast<float*>(scale.data_ptr()), K));
   return {out, scale};
 }
 
@@ -1507,7 +1510,7 @@ torch::Tensor w3_gemm_wide(torch::Tensor x, torch::Tensor x_scale, torch::Tensor
   TORCH_CHECK(M >= 1 && N % kBlockRows == 0 && K % kChunk == 0, "N must be a multiple of 128 and K of 128");
   TORCH_CHECK(planes.numel() == static_cast<int64_t>(N / 32) * (K / kChunk) * kPlaneWords * 4, "the wide kernel takes three-bit planes");
   TORCH_CHECK(scales.numel() == static_cast<int64_t>(N / 32) * (K / kChunk) * kScaleWords * 16, "scales layout mismatch");
-  TORCH_CHECK(splits >= 1 && (K / kChunk) % splits == 0, "splits must divide the chunk count");
+  TORCH_CHECK(splits >= 1 && splits <= K / kChunk, "more splits than chunks");
   const bool grouped = x_scale.numel() == static_cast<int64_t>(M) * (K / 32) && K > 32;
   const int x_scale_stride = x_scale.numel() == 1 ? 0 : 1;
   TORCH_CHECK(grouped || x_scale_stride == 0 || x_scale.numel() == M, "x_scale must be a scalar, one per row or one per row and 32-group");

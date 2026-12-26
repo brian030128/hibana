@@ -232,7 +232,7 @@ def test_invalid_prompt_rejected_before_admission(monkeypatch, ids, budget):
 def test_profile_and_verify_capacity(monkeypatch):
     ex = tiny_executor(monkeypatch)
     ex.validate_request([1], SamplingParams(max_new_tokens=511))
-    ex.spec = SimpleNamespace(k=3)
+    ex.spec = SimpleNamespace(k=3, steps=4)
     ex.kv_pool.num_pages = 513
     with pytest.raises(InvalidRequest, match='scratch'):
         ex.validate_request([1], SamplingParams(max_new_tokens=511))

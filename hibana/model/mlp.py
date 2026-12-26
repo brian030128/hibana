@@ -23,6 +23,11 @@ class Mlp:
         if fused_silu_quant:
             mlp_fusion.available(self.gate_up.weight.device)  # compile the fused prefill kernel at load (once)
 
+    @property
+    def into(self) -> torch.Tensor:
+        """The global scale an NVFP4 input is quantized with (`prequantized`)."""
+        return self.gate_up.input_scale_inv
+
     def __call__(self, x: torch.Tensor | None, prequantized: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
         """x [rows, H] BF16, or None with `prequantized`: x already quantized for gate_up (the fused prefill norm)."""
         rows = x.shape[0] if x is not None else prequantized[0].shape[0]

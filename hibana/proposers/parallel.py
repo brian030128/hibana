@@ -172,6 +172,8 @@ class ParallelProposer:
     final_norm = False  # the draft also reads the target's final norm rows (set from the model)
     pages = False  # HIBANA_HIDRAFT: past its window a draft reads the pages the target attends to most
     store = kv_pool = None
+    score_drafts = False  # set by a depth policy that reads `Proposal.acceptance` (engine/depth.RowBudget with packed graphs)
+    copied = 0  # rows a round may commit past the drafter's k + 1 (HIBANA_SPEC_LOOKUP, set by engine/spec.py)
     score_scale = 1.0  # the target's factor on its attention scores (`Target.score_scale`), as the page scan applies it
     picks = None  # feature-window handle of a snapshot -> the pick of the request that left it: a resume reads it ahead
     page_drafts = window_drafts = 0  # drafts past the budget that read picked pages / still the window
@@ -256,7 +258,6 @@ class ParallelProposer:
         # the pinned draft's acceptance calibration (qwen38_config.DRAFT_CALIBRATION); the raw top probability for a
         # checkpoint served with --draft
         self.calibration = (1.0, 0.0, 0.0, 0.0)
-        self.score_drafts = False  # set by a depth policy that reads `Proposal.acceptance` (engine/depth.RowBudget with packed graphs)
 
     def _configure_pages(self, cfg, served):
         self.budget, self.recent, self.nq = cfg.hidraft_budget or self.window - 1, cfg.hidraft_recent, cfg.hidraft_queries
@@ -495,7 +496,13 @@ class ParallelProposer:
             tokens_s, laws = sampled_lattice(candidates, scores, params, rng)
         else:
             tokens_s, laws = sample_lattice(candidates, scores, [r.params for r in requests], [r.generator for r in requests])
-        return Proposal(tokens_s, laws, candidates)  # sampled rounds verify one depth for all: no scores
+        return Proposal(tokens_s, laws, candidates, acceptance=self.acceptance(candidates, scores, tokens_s) if self.score_drafts else None)
+
+    def passed(self, requests, *, graphs):
+        """A round whose drafts are not this drafter's (`Lookup`): what `propose` does beside drafting."""
+        self._feedback_enabled = graphs
+        if self.pages:  # pages sealed, picks moved on and the coming forward's stamp armed
+            self._page_histories(requests, 1)
 
     # ---- HiDraft: the target picks the pages, the page store holds them (proposers/hidraft.py) ----
     def _seal(self, req, state):
@@ -838,7 +845,7 @@ class ParallelProposer:
         counts = [len(tokens) for tokens in emitted]
         starts = [req.committed_len - count for req, count in zip(requests, counts)]
         states = [req.proposer_state for req in requests]
-        if (any(not 1 <= n <= self.k + 1 for n in counts)
+        if (any(not 1 <= n <= self.k + 1 + self.copied for n in counts)
                 or any(not isinstance(s, DraftState) or not s.valid or s.end != start or start < 0
                        for s, start in zip(states, starts))
                 or len({s.slot for s in states}) != len(states)):

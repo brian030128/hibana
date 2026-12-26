@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Muse Glimmer's weight-only projections: the checkpoint's NVFP4 weights under BF16 activations, on FlashInfer's CuTe
-DSL GEMM and, for up to 16 rows, `kernels/fp4.py`. Nothing quantizes activations."""
+DSL GEMM and, for up to 64 rows, `kernels/fp4.py`. Nothing quantizes activations."""
 
 from __future__ import annotations
 
@@ -66,8 +66,9 @@ class PackedLinear:
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         rows = x.reshape(-1, self.in_features).contiguous()
         out = torch.empty((len(rows), self.out_features), dtype=torch.bfloat16, device=rows.device)
-        if len(rows) <= fp4.MAX_ROWS and self.out_features >= fp4.MIN_COLUMNS:
-            fp4.fp4_linear(rows, self.weight, self.scales, self.gain, out)
+        tiling = fp4.tiling(self.out_features, self.in_features, len(rows))
+        if tiling is not None:
+            fp4.fp4_linear(rows, self.weight, self.scales, self.gain, out, tiling)
             return out.view(*x.shape[:-1], -1)
         piece = PRODUCT_ROWS.get(self.in_features, PREFILL_CHUNK)
         for part, result in zip(rows.split(piece), out.split(piece)):

@@ -56,7 +56,9 @@ def needed(target, cfg, tp_size: int = 1) -> list:
         if cfg.inkling_trunk == "nf12":
             loaders.append(nf12._module)
     if target.family == "muse":
+        from hibana.kernels import muse
         loaders += [fp4._module] + [w3._module] * bool(cfg.muse_weights)
+        loaders += [muse._attention_module] * (cfg.muse_prefill != "exact")
     if target.family == "nemochonk":
         from hibana.kernels import dsa_indexer, gdp, mxfp4_moe, mxfp8, sparse_mqa, wide_residual
         loaders += [gdp._module, gdp._conv_module, mxfp4_moe._module, mxfp8._small_module,
