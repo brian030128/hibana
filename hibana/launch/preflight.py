@@ -87,6 +87,12 @@ def snapshot_dir(cache: Path, repo: str, revision: str) -> Path | None:
                 files = set(json.loads(index.read_text())["weight_map"].values())
                 if all((d / f).is_file() for f in files):
                     return d
+        if (d / "w3" / "shapes.json").is_file():  # Muse Glimmer's mixed 3-bit weights: a file a layer, and the rest of the model's
+            layers = {name.split(".layers.")[1].split(".")[0] for name in json.loads((d / "w3" / "shapes.json").read_text())["shapes"]}
+            rest = [p.name for p in (d / "rest").glob("rest-*-of-*.safetensors")]
+            if len(list((d / "w3").glob("layer_*.safetensors"))) == len(layers) and rest and len(rest) == int(rest[0][14:19]):
+                return d
+            continue
         index = d / "model.safetensors.index.json"
         files = set(json.loads(index.read_text())["weight_map"].values()) if index.is_file() else {"model.safetensors"}
         if (d / "config.json").is_file() and all((d / f).is_file() for f in files):
@@ -115,6 +121,8 @@ def pinned_snapshots(s: Settings) -> list[tuple[Path, str, str]]:
     """(cache, repo, revision) of the target's checkpoint and, for a parallel draft served from the pinned snapshot, its draft."""
     c = model_config(s.target)
     out = [(s.model_cache, c.MODEL_ID, c.MODEL_REVISION)]
+    if s.target == "muse" and s.get("HIBANA_MUSE_WEIGHTS") == "w3":
+        out.append((s.hf_cache, *c.W3_PIN))
     if s.parallel_draft and s.draft_dir is None:
         out.append((s.hf_cache, *c.DRAFT_PINS[s.proposer]))  # the target's own drafter
     return out

@@ -23,6 +23,7 @@ import torch
 from hibana.target import DEFAULT_TARGET
 from hibana.engine.contracts import Capabilities, FeatureRequest, ProposerRequirements
 from hibana.engine.rejection import Proposal, sample_lattice
+from hibana.engine.upload import upload
 
 
 class FeatureCache:
@@ -325,7 +326,7 @@ class ParallelProposer:
         self.features[state.slot, ring] = hidden
         if self.pages:
             self.kv.ensure(state, start, start + len(hidden))
-            rows = torch.from_numpy(self.kv.rows(state, start, start + len(hidden))).to(self.context.device)
+            rows = upload(self.kv.rows(state, start, start + len(hidden)), torch.int64, self.context.device)
         else:
             rows = state.slot * self.pitch + ring
         self.model.context_kv(hidden, self._unrotated(positions), self.caches, rows)
@@ -360,6 +361,9 @@ class ParallelProposer:
 
     def ingest_prefill(self, req, ids, start, result):
         state = self._state(req)
+        forward = torch.cuda.Event() if self.pages else None
+        if forward is not None:
+            forward.record()
         if start and state.end == 0:
             # The snapshot the request resumed from: its lock keeps it (and its window) until this chunk is ingested.
             handle = req.match.snapshot.auxiliary.get(self.cache_identity) if req.match is not None else None
@@ -410,6 +414,10 @@ class ParallelProposer:
             if limit in req.private:
                 self._save(req, req.private[limit])
             offset = limit
+        if forward is not None and end < req.prefill_len:
+            # The next chunk's host work runs beside this chunk's draft rows (4 ms of 470 the GPU idled); waiting for the
+            # target's forward keeps the queue so short that a new request waits no longer.
+            forward.synchronize()
 
     def start(self, req, token):
         state = self._state(req)
@@ -655,7 +663,7 @@ class ParallelProposer:
         HIBANA_HIDRAFT_QUERIES of a request rank its pages."""
         n = min(len(queries), self.nq)
         positions = range(end - n, end)
-        self.tq[state.slot, [p % self.nq for p in positions]] = queries[len(queries) - n:].view(n, *self.tq.shape[2:])
+        self.tq[state.slot, upload([p % self.nq for p in positions], torch.int64, self.tq.device)] = queries[len(queries) - n:].view(n, *self.tq.shape[2:])
         for p in positions:
             state.qpos[p % self.nq] = p
 

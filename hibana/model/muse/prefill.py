@@ -8,7 +8,7 @@ MXFP8, E4M3 with a power of two per 32, rounds the 3-bit weights by 2.7%. For NV
 with the least squared error (`kernels.muse.transcode`): 5.6% of the 3-bit matrix's norm, where 3 bits themselves left about
 20%. NVFP4 matrices keep their codes, and their scales too unless a fused neighbour brings another tensor scale. This
 checkpoint was not trained for FP4 activations: on real text they move the logits more than the rounded weights do. KL to the
-exact prefill: 0.055 for `fp4`, 0.053 with q and the gate in MXFP8 too, 0.028 for `fp8`."""
+exact prefill: 0.055 for `fp4` (o in NVFP4 too adds 0.008), 0.053 with q and the gate in MXFP8 too, 0.028 for `fp8`."""
 
 from __future__ import annotations
 

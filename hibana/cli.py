@@ -81,7 +81,10 @@ def resolved_engine_env(args) -> dict[str, str]:
     if args.verify_state is not None:
         overrides["HIBANA_VERIFY_STATE"] = args.verify_state
     s = resolve(args.target, overrides=overrides, env=dict(os.environ), tp=args.tp)
-    env = {**s.engine_env(preflight.ensure_w3(s, fetch=False)), **os.environ}
+    resolved = s.engine_env(preflight.ensure_w3(s, fetch=False))
+    env = {**resolved, **os.environ}
+    if "HIBANA_MUSE_WEIGHTS" in resolved:  # `w3` by hand: the engine takes the directory it resolved to
+        env["HIBANA_MUSE_WEIGHTS"] = resolved["HIBANA_MUSE_WEIGHTS"]
     for name, value in (("host", s.host), ("port", s.port), ("proposer", s.proposer),
                         ("verify_state", s.get("HIBANA_VERIFY_STATE", "reconstruct")),
                         ("draft_precision", s.get("HIBANA_DRAFT_PRECISION", "bf16")),

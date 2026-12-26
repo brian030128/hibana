@@ -8,6 +8,7 @@ layers' K/V rounded to NVFP4, the query's own token included.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import accumulate
 
 import torch
 
@@ -69,9 +70,11 @@ class ChunkPlan:
     """`kernels.muse.chunk_attention` for one chunk, called as a planned FlashInfer wrapper is."""
     pages: torch.Tensor
     blocks: torch.Tensor
+    ends: torch.Tensor  # the sequences' last rows
+    end_blocks: torch.Tensor  # for the queries of those rows alone
 
     def run(self, q: torch.Tensor, cache, kv_cache_sf=None) -> torch.Tensor:
-        return chunk_attention(q, cache, self.pages, self.blocks, SCALE)
+        return chunk_attention(q, cache, self.pages, self.blocks if len(q) > len(self.ends) else self.end_blocks, SCALE)
 
 
 class PrefillPlans:
@@ -93,8 +96,9 @@ class PrefillPlans:
         for name, lists, dtype, window in (("full", pages, kv_pool.dtype, None), ("local", near, sliding.dtype, c.SLIDING_WINDOW)):
             lengths, indices = [p.shape[0] for p in lists], torch.cat(lists)
             if chunk and window is None and dtype == torch.float8_e4m3fn:
-                blocks = upload(attention_blocks(counts, lengths), torch.int32, indices.device)
-                layout.full = ChunkPlan(indices.to(torch.int32), blocks)
+                blocks = upload(attention_blocks(counts, lengths) + attention_blocks([1] * len(counts), lengths), torch.int32, indices.device)
+                ends = upload([end - 1 for end in accumulate(counts)], torch.int64, indices.device)
+                layout.full = ChunkPlan(indices.to(torch.int32), blocks[:-len(counts)], ends, blocks[-len(counts):])
                 continue
             wrapper = getattr(self, name)
             planner = AttentionPlanner(AttentionGeometry(**geometry, kv_dtype=dtype, window_left=window and window - 1))
@@ -140,8 +144,9 @@ class Attention:
         self.cos_sin = cos_sin  # a full layer's: one row, the identity rotation
         self.unit = torch.zeros(c.HEAD_DIM, dtype=torch.bfloat16, device=device)  # the QK norms have no weight
 
-    def forward(self, x, positions: torch.Tensor, layout: Layout | None, kv_pool) -> torch.Tensor:
-        """x: BF16, or a prefill chunk's input in the formats `into`."""
+    def forward(self, x, positions: torch.Tensor, layout: Layout | None, kv_pool, rows: torch.Tensor | None = None) -> torch.Tensor:
+        """x: BF16, or a prefill chunk's input in the formats `into`. rows: the `ChunkPlan.ends` of a full layer whose other
+        rows leave only their keys and values."""
         t, chunk = positions.shape[0], isinstance(x, tuple)
         if chunk:
             (q, gate), (k, v) = (part.chunk(2, 1) for part in self.wide(x))
@@ -160,7 +165,7 @@ class Attention:
             self._store(pool, layout.window_pages, k, v, at)
             if layout.local is None:
                 return self.o(self._window(q, pool.cache(self.index), layout, gate))
-            attn = layout.local.run(q, pool.cache(self.index))
+            attn = layout.local.run(q, pool.cache(self.index), out=torch.empty_like(q))  # its own would be zeroed first: 2.4 ms a chunk
         else:
             self._store(kv_pool, layout.pages, k, v, at)
             if self.tap is not None:
@@ -168,6 +173,9 @@ class Attention:
                 features["queries"] = q.reshape(t, Q)
                 if verify and self.signal is not None:
                     self.signal()
+            if rows is not None:
+                q, gate, t = q[rows], gate[rows], len(rows)
+                out = lambda y: self.o(gated(y, gate))  # noqa: E731
             attn = layout.full.run(q, kv_pool.cache(self.index), kv_cache_sf=kv_pool.scales(self.index))
         return out(attn.reshape(t, Q))
 

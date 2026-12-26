@@ -757,7 +757,8 @@ class Executor:
         cu = [0]
         for _, n in chunks:
             cu.append(cu[-1] + n)
-        last_rows = [c - 1 for c in cu[1:]]
+        # a model may return the sequences' last rows alone (Muse Glimmer's chunks)
+        last_rows = [c - 1 for c in cu[1:]] if len(out["norm"]) == cu[-1] else range(len(chunks))
         finishing = [i for i, (req, n_new) in enumerate(chunks) if req.prefill_pos + n_new == req.prefill_len]
         tokens = None
         if finishing:
@@ -796,13 +797,15 @@ class Executor:
         new_ids = self._model_ids(req, req.prefill_ids[start:end])
         self.state.commit_prefill(req, end)
         self._chunk_checkpoint(req, end)
+        token = None
+        if end == n:  # on its way while the host works on the draft's pages
+            logits = self.model.logits(out["norm"][-1:])
+            sampled = self.sampler.sample(logits, [req.params], [req.generator], sample_masks([req], logits.shape[-1]))
         if self.spec is not None:
             self.spec.ingest_prefill(req, new_ids, start, out)
         self.state.checkpoint(req, end)  # the drafter ingested the chunk: its snapshots go in, the lock moves
-        token = None
         if end == n:
-            logits = self.model.logits(out["norm"][-1:])
-            token = int(self.sampler.sample(logits, [req.params], [req.generator], sample_masks([req], logits.shape[-1])).item())
+            token = int(sampled.item())
             logprob = request_logprobs([req], logits, [[token]])[0]
             if self.spec is not None:
                 self.spec.start(req, token)

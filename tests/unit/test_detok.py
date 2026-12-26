@@ -78,3 +78,19 @@ def test_whole_output_matches_a_single_decode():
     d = Detokenizer(tok)
     deltas, _ = feed(d, ids)
     assert "".join(deltas) == text == d.text
+
+
+def test_an_encode_resumed_from_an_earlier_text_is_the_whole_encode(tmp_path):
+    """Turns that grow, are edited or cut inside an added token: the ids and offsets of encoding the text at once."""
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    from hibana.tokenizer import SnapshotTokenizer
+    vocab = {ch: i for i, ch in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))} | {"ab": 256, "Ġa": 257, "abab": 258}
+    tok = Tokenizer(models.BPE(vocab, [("a", "b"), ("Ġ", "a"), ("ab", "ab")]))
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.add_special_tokens(["<|eot|>"])
+    tok.save(str(tmp_path / "tokenizer.json"))
+    resumed, first = SnapshotTokenizer(tmp_path), "ab ab<|eot|>abab é\n"
+    for text in (first, first + "<|eot|> abab", first + "ab<|eot|>🙂 a", first[:9] + "ab", "abab", first + "<|eot|> ababab", ""):
+        whole = tok.encode(text, add_special_tokens=False)
+        assert resumed.encode_with_offsets(text) == (whole.ids, whole.offsets)

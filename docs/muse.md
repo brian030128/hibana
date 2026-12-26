@@ -5,16 +5,34 @@
 the normal launcher.
 
 ```bash
-hibana serve muse
-hibana serve muse --throughput      # up to 16 requests together
+hibana serve muse                   # `fast`: the 3-bit weights and lossy options
+hibana serve muse --exact           # Meta's release, exactly
+hibana serve muse --throughput      # the release, up to 16 requests together
 hibana chat muse
 ```
 
-It serves text only (the checkpoint's vision tower is not loaded) and drafts with Meta's DFlash2 draft. Every profile
-serves the checkpoint's own weights and verifies every draft exactly; `exact` and `fast` decode up to 4 requests
-together, `throughput` up to 16. `exact` keeps all K/V in BF16; `fast` and `throughput` keep the full layers' in NVFP4.
-There are no 3-bit copies, the SSD tier is off in every profile, and constrained output is rejected
+It serves text only (the checkpoint's vision tower is not loaded) and drafts with Meta's DFlash2 draft. `exact` and
+`throughput` serve the release's own weights and verify every draft exactly; [`fast`](#fast) serves mixed 3-bit weights.
+`exact` and `fast` decode up to 4 requests together, `throughput` up to 16. `exact` keeps all K/V in BF16; `fast` keeps
+the full layers' in FP8, `throughput` in NVFP4. The SSD tier is off in every profile, and constrained output is rejected
 ([API](api.md#constrained-output)).
+
+## Fast
+
+| Setting | `fast` | What it does |
+|---|---|---|
+| `HIBANA_MUSE_WEIGHTS` | `w3` | the pinned mixed checkpoint (`W3_PIN` in `model/muse/config.py`): 3-bit, NVFP4 and FP8 projections trained at those formats against the BF16 model; `release` serves Meta's, a directory another |
+| `HIBANA_MUSE_LM_HEAD`, `HIBANA_MUSE_DRAFT` | `w3` | [3-bit reads](#3-bit-reads) of the head and the draft |
+| `HIBANA_MUSE_PREFILL` | `fp4` | [second copies](#prefill-copies) of the weights for prompts, 13.9 GiB |
+| `HIBANA_KV_FORMAT` | `fp8` | the full layers' K/V; NVFP4 there cost these weights 1.2 points of top-token agreement with the BF16 model |
+| `HIBANA_SPEC_POLICY`, `HIBANA_SPEC_LOOKUP` | `budget`, `47` | rows by their worth, and [copied drafts](#the-draft) |
+| `HIBANA_ACCEPT_DEFAULT`, `HIBANA_ACCEPT_SOFT` | `3:2.0`, `0.5` | [relaxed acceptance](operations.md#settings) |
+
+Against `exact`, the lossy gate (one GB10) reads one request's decoding at x1.50 [1.43, 1.58] over 28 prompts and
++0.2 points [-0.3, +0.7] over 4,733 questions at four requests: GSM8K +0.2, HumanEval -2.4 [-5.8, +0.9], MBPP -0.2,
+MGSM +0.4. infer-bench's scored run, prompts included, read x1.47 [1.43, 1.52] and +0.0 points before the last prefill
+changes, and x1.48 [1.43, 1.54] on questions drawn afterwards. It holds 34.6 GiB beside the K/V where `exact` holds 19.8.
+With the release's weights, head and NVFP4 K/V the other settings read x1.33 in infer-bench.
 
 ## The model
 
@@ -45,10 +63,9 @@ positions, thirteen times. Hidden size 6,656, SwiGLU width 19,968, 32 query and 
 
 There is no recurrent state (`HIBANA_VERIFY_STATE=snapshots`). The 13 full layers keep every token's K/V in the KV
 pool: in `exact` as BF16 (13,312 bytes a token; `HIBANA_KV_FORMAT=sim-bf16`, a BF16 pool whose writes are not rounded),
-in `fast` and `throughput` as NVFP4 (3,744 bytes). The 39 window layers keep theirs in the sliding pool
+in `fast` as FP8 and in `throughput` as NVFP4 (3,744 bytes). The 39 window layers keep theirs in the sliding pool
 (`cache/sliding_pool.py`), in BF16 whatever `HIBANA_KV_FORMAT` says (`Target.window_kv_bf16`): a running request holds
-its last window there, a cached prefix's snapshot the window before it. `HIBANA_KV_FORMAT=fp8` is accepted but
-unmeasured.
+its last window there, a cached prefix's snapshot the window before it.
 
 ## Arithmetic
 
@@ -120,7 +137,7 @@ Replies that copy from the prompt gain most: on RULER v2 one request decodes at 
 
 ## 3-bit reads
 
-Two settings, both off by default, replace a round's reads outside the 52 layers by 3-bit ones ([w3](../hibana/kernels/w3.py)):
+Two settings, both on in `fast` and off elsewhere, replace a round's reads outside the 52 layers by 3-bit ones ([w3](../hibana/kernels/w3.py)):
 
 - `HIBANA_MUSE_LM_HEAD=w3`, for `HIBANA_MUSE_WEIGHTS` with a BF16 head (2.7 GB, read by verification and by the draft's
   selector): a 3-bit copy (0.55 GB) scores the vocabulary and the BF16 rows score its best 128 tokens again. One read of
@@ -137,16 +154,17 @@ Two settings, both off by default, replace a round's reads outside the 52 layers
 `HIBANA_MUSE_WEIGHTS=DIR` serves the BF16 checkpoint, or one whose projections are each 3-bit, NVFP4, FP8 or BF16, in place
 of the pinned release. The 3-bit kernel is bound by its FP32 group scales at 119 TFLOP/s, so a prefill chunk runs at about
 half the pinned release's speed. `HIBANA_MUSE_PREFILL` gives calls of more than 64 rows second copies of the weights; it is
-`exact` (none) by default, and the others change the logits of the prompt. With `HIBANA_KV_FORMAT=fp8` such a call's full
-layers also run [their own attention kernel](../hibana/kernels/csrc/muse_attn.cu), which rounds the queries to FP8. One
-GB10, a mixed 3-bit checkpoint, FP8 K/V (NVFP4 for `exact`'s speed), KL and top-1 agreement against its own `exact` prefill
-over eight texts of 2,048 tokens:
+`fp4` in `fast` and `exact` (none) elsewhere, and the others change the logits of the prompt. With `HIBANA_KV_FORMAT=fp8` such a call's full
+layers also run [their own attention kernel](../hibana/kernels/csrc/muse_attn.cu), which rounds the queries and the attention
+weights to FP8, and the last layer computes only its keys and values and the prompt's last row. One GB10, a mixed 3-bit
+checkpoint, FP8 K/V (NVFP4 for `exact`'s speed), KL and top-1 agreement against its own `exact` prefill over eight texts of
+2,048 tokens:
 
 | Setting | Formats | 32K prompt, tok/s | Extra memory | KL | Same top token |
 |---|---|---|---|---|---|
 | `exact` | the checkpoint's | 1,402 | 0 | reference | reference |
 | `fp8` | MXFP8 on both sides | 2,390 | 24.9 GiB | 0.028 | 96.9% |
-| `fp4` | NVFP4 on both sides for q, the gate and the MLPs, MXFP8 for k, v and o | 3,910 | 13.9 GiB | 0.055 | 94.5% |
+| `fp4` | NVFP4 on both sides for q, the gate and the MLPs, MXFP8 for k, v and o | 4,190 | 13.9 GiB | 0.055 | 94.5% |
 
 The pinned release reads the same prompt at 2,719 tok/s. There the settings copy its attention alone: `fp4`
 reads 4,010 tok/s with FP8 K/V. The copies are encoded at every start, which then takes about 30 s instead of 7.

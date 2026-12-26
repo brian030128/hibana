@@ -41,6 +41,7 @@ import numpy as np
 import torch
 
 from hibana.cache.ssd_store import ALIGN, GIB, _lock, block_hash, memory_backed
+from hibana.engine.upload import upload
 
 PAGE = 64  # tokens a page
 MAP = 64  # pages of a slot's `PagedKV.rowmap`, a ring by page number: more than a window of them
@@ -475,8 +476,9 @@ class PagedKV:
         if new:
             for page in new:
                 state.blocks[page] = self.store.take()
-            self.rowmap[state.slot, torch.tensor([page % self.map for page in new], device=self.device)] = torch.tensor(
-                [self.store.block_rows(state.blocks[page]) for page in new], device=self.device)
+            pages, rows = upload([[page % self.map for page in new], [self.store.block_rows(state.blocks[page]) for page in new]],
+                                 torch.int64, self.device)
+            self.rowmap[state.slot, pages] = rows
 
     def rows(self, state, start, end):
         """The rows of the request's own K/V at positions start .. end - 1 (int64, on the host)."""

@@ -34,7 +34,7 @@ def attention_blocks(counts: list[int], lengths: list[int]) -> list[tuple[int, i
 def chunk_attention(q: torch.Tensor, cache: tuple[torch.Tensor, torch.Tensor], pages: torch.Tensor, blocks: torch.Tensor,
                     scale: float) -> torch.Tensor:
     """A prefill chunk's rows q BF16 [T, 32, 128] against their sequences' keys up to their own, in FP8 pages of one token
-    (csrc/muse_attn.cu); queries and keys of unit RMS, which meet in E4M3."""
+    (csrc/muse_attn.cu); queries and keys of unit RMS, which meet in E4M3, as the weights do."""
     out = torch.empty_like(q)
     _attention_module().attention(q, *cache, pages, blocks, out, scale)
     return out

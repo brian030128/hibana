@@ -20,7 +20,7 @@ from hibana.kernels.muse import sandwich
 from hibana.model.mlp import Mlp
 from hibana.model.muse import config as c
 from hibana.model.muse import mixed, prefill
-from hibana.model.muse.attention import Attention, Layout, PackedRows, PrefillPlans
+from hibana.model.muse.attention import Attention, ChunkPlan, Layout, PackedRows, PrefillPlans
 from hibana.model.muse.linear import PackedLinear, compile_kernels
 from hibana.model.rope import PartialRotary
 from hibana.target import MUSE, Target
@@ -63,13 +63,17 @@ class Layer:
         self.attn = Attention(w, f"{p}.self_attn", index, device, cos_sin)
         self.mlp = mixed.Mlp(w, f"{p}.mlp", device) if isinstance(w, mixed.Folder) else Mlp(w, f"{p}.mlp", device, c.INTERMEDIATE_SIZE)
 
-    def forward(self, x, hidden: torch.Tensor, following: torch.Tensor, positions: torch.Tensor, layout: Layout | None, kv_pool, chunk: bool, into):
+    def forward(self, x, hidden: torch.Tensor, following: torch.Tensor, positions: torch.Tensor, layout: Layout | None, kv_pool, chunk: bool, into, rows=None):
         """x: the normalized input of this layer; hidden: the stream, updated in place. -> the stream normalized with the
-        weight `following`, the next layer's input, in the format `into` (`kernels.muse.sandwich`)."""
+        weight `following`, the next layer's input, in the format `into` (`kernels.muse.sandwich`). rows: the only ones whose
+        output is read, or None."""
         eps = c.POST_NORM_EPS, c.RMS_NORM_EPS
         # a chunk's norms quantize for the products that read them
         mlp = self.mlp.into if chunk else None
-        x = sandwich(self.attn.forward(x, positions, layout, kv_pool), hidden, self.post_attention, self.pre_mlp, *eps, mlp)
+        y = self.attn.forward(x, positions, layout, kv_pool, rows)
+        if rows is not None:  # a few: from here on as in decoding
+            hidden, mlp = hidden[rows], None
+        x = sandwich(y, hidden, self.post_attention, self.pre_mlp, *eps, mlp)
         x = self.mlp(x) if mlp is None else self.mlp(None, prequantized=x)
         return sandwich(x, hidden, self.post_mlp, following, *eps, into)
 
@@ -166,12 +170,18 @@ class Muse:
         if capture:
             out["embed"], out["layers"] = hidden.clone(), []
         chunk = ctx.mode == "prefill" and hidden.shape[0] > prefill.MIN_ROWS
+        # nothing reads the last layer of a chunk but at its sequences' last rows (its kernels: 8 ms of 470, 16 of 580 at 30K)
+        wanted, ends = ctx.feature_request, None
+        if (chunk and layout is not None and isinstance(layout.full, ChunkPlan) and not capture and not wanted.final_norm
+                and self.layers[-1].index not in wanted.layers):
+            ends = layout.full.ends
         inputs = [(layer.input_norm, layer.attn.into if chunk else None) for layer in self.layers] + [(self.final_norm, None)]
         x = sandwich(None, hidden, None, inputs[0][0], 0.0, c.RMS_NORM_EPS, inputs[0][1])
         for layer, (norm, into) in zip(self.layers, inputs[1:]):
             if layer.index == ctx.feature_request.queries:
                 layer.attn.tap = (out.setdefault("features", {}), ctx.mode == "verify")
-            x = layer.forward(x, hidden, norm, ctx.positions, layout, ctx.kv_pool, chunk, into)
+            x = layer.forward(x, hidden, norm, ctx.positions, layout, ctx.kv_pool, chunk, into,
+                              ends if layer is self.layers[-1] else None)
             if layer.index in ctx.feature_request.layers:  # a draft reads its tapped layers' outputs
                 out.setdefault("features", {})[layer.index] = hidden.clone()
             if capture:

@@ -175,7 +175,7 @@ def test_chunk_norms_and_gate_quantize_as_separate_launches_do(rows):
 
 @pytest.mark.parametrize("counts, lengths", [([5, 200], [5, 3000]), ([150], [150]), ([130], [2100])])
 def test_chunk_attention_matches_pytorch(counts, lengths):
-    """Sequences of their own lengths on scattered pages, each row up to its own key, the queries rounded to E4M3."""
+    """Sequences of their own lengths on scattered pages, each row up to its own key, the queries and weights rounded to E4M3."""
     from hibana.kernels.muse import attention_blocks, chunk_attention
     from hibana.model.muse.attention import SCALE, reference
     gen = torch.Generator(device="cuda").manual_seed(len(counts))
@@ -191,7 +191,7 @@ def test_chunk_attention_matches_pytorch(counts, lengths):
         own = pages[key:key + length].long()
         padded = torch.cat([torch.zeros(length - n, 32, 128, device="cuda"), q[row:row + n]])
         want = reference(padded, k[own, 0].float(), v[own, 0].float(), None)[-n:]
-        assert (out[row:row + n].float() - want).norm() / want.norm() < 0.005
+        assert (out[row:row + n].float() - want).norm() / want.norm() < 0.03
         row, key = row + n, key + length
 
 

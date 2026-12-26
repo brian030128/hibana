@@ -128,7 +128,7 @@ class EngineConfig:
     # --- weights and numerics
     w3_decode: bool = False                   # HIBANA_W3_DECODE: 3-bit decode copies for calls of <= 128 rows (the 27B's layers and FP8 draft; Flash-Next's trunk <= 64; Inkling's experts at every call)
     w3_checkpoint: str | None = None          # HIBANA_W3_CHECKPOINT: the target's calibrated copies (required on Flash-Next; the 27B rounds to nearest without)
-    muse_weights: str | None = None           # HIBANA_MUSE_WEIGHTS: a directory of Muse Glimmer weights to serve instead of the pinned NVFP4 release (model/muse/mixed.py)
+    muse_weights: str | None = None           # HIBANA_MUSE_WEIGHTS: a directory of Muse Glimmer weights to serve instead of the pinned NVFP4 release (model/muse/mixed.py), which `release` names; the launcher turns w3 into the pinned 3-bit ones
     muse_lm_head: str = "bf16"                # HIBANA_MUSE_LM_HEAD: how HIBANA_MUSE_WEIGHTS' BF16 lm_head is read: bf16 | w3 (a 3-bit copy scores every token, the BF16 rows its best 128 again)
     muse_draft: str = "nvfp4"                 # HIBANA_MUSE_DRAFT: Muse Glimmer's DFlash2 projections: nvfp4 (the checkpoint's) | w3-conv (3-bit copies of its BF16 convolution projections) | w3 (of all of them)
     muse_prefill: str = "exact"               # HIBANA_MUSE_PREFILL: Muse Glimmer's prefill: exact, or from second copies: fp8 (MXFP8 on both sides) or fp4 (that for k, v and o, NVFP4 on both sides for q, the gate and the MLPs; model/muse/prefill.py)
@@ -255,7 +255,7 @@ class EngineConfig:
             tp_allreduce=_str(e, "HIBANA_TP_ALLREDUCE", "rdma"),
             w3_decode=_flag(e, "HIBANA_W3_DECODE"),
             w3_checkpoint=_str(e, "HIBANA_W3_CHECKPOINT"),
-            muse_weights=_str(e, "HIBANA_MUSE_WEIGHTS"),
+            muse_weights=None if e.get("HIBANA_MUSE_WEIGHTS") == "release" else _str(e, "HIBANA_MUSE_WEIGHTS"),
             muse_lm_head=_str(e, "HIBANA_MUSE_LM_HEAD", "bf16"),
             muse_draft=_str(e, "HIBANA_MUSE_DRAFT", "nvfp4"),
             muse_prefill=_str(e, "HIBANA_MUSE_PREFILL", "exact"),

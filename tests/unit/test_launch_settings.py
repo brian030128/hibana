@@ -587,12 +587,21 @@ def test_nemochonk_profiles_and_lm_head_resolution(env):
 
 
 def test_muse_serves_its_dflash2_draft_exactly(env):
-    for profile in ("exact", "fast", "throughput"):
+    from hibana.engine.config import EngineConfig
+    from hibana.launch.preflight import pinned_snapshots
+    from hibana.model.muse.config import W3_PIN
+    for profile in ("exact", "throughput"):
         s = resolve(env, "muse", profile)
         assert (s.target, s.port, s.proposer, s.get("HIBANA_SPEC")) == ("muse", 30012, "dflash2", "15")
         assert s.get("HIBANA_KV_FORMAT") == ("sim-bf16" if profile == "exact" else "nvfp4")  # `exact` never rounds K/V
         assert (s.get("HIBANA_VERIFY_STATE"), s.get("HIBANA_W3_DECODE")) == ("snapshots", "0")
         assert s.get("HIBANA_ACCEPT_DEFAULT") == "off" and float(s.get("HIBANA_ACCEPT_SOFT")) == 0  # no lossy option
+        assert len(pinned_snapshots(s)) == 2 and "HIBANA_MUSE_WEIGHTS" not in s.engine_env(None)
+    fast, release = resolve(env, "muse", "fast"), resolve({**env, "HIBANA_MUSE_WEIGHTS": "release"}, "muse", "fast")
+    # the 3-bit weights are fetched with the release (its tokenizer and config) and reach the engine as a directory
+    assert W3_PIN in [pin[1:] for pin in pinned_snapshots(fast)] and fast.engine_env(None)["HIBANA_MUSE_WEIGHTS"].endswith(W3_PIN[1])
+    assert len(pinned_snapshots(release)) == 2 and EngineConfig.from_env(release.engine_env(None)).muse_weights is None
+    assert not resolve({**env, "HIBANA_SPEC": "0"}, "muse", "fast").get("HIBANA_SPEC_LOOKUP")  # plain decode has nothing to copy into
     for wrong in ({"HIBANA_PROPOSER": "mtp"}, {"HIBANA_W3_DECODE": "1"}, {"HIBANA_DRAFT_PRECISION": "fp8"}, {"HIBANA_VERIFY_STATE": "reconstruct"}):
         with pytest.raises(ValueError, match="Muse"):
             resolve({**env, **wrong}, "muse")

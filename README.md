@@ -163,10 +163,10 @@ Meta's 30B dense model, trained for NVFP4, on one Spark.
 uv run hibana serve muse                # http://127.0.0.1:30012
 ```
 
-- **Download:** 19 GB
+- **Download:** 19 GB, 20 GB more in `fast`, the default profile
 - **Input:** text
 - **Draft:** [meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
-- **Checkpoint:** [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)
+- **Checkpoint:** [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4); `fast`: [brian920128/Muse-Glimmer-1.5-30B-W3-Mixed-3.7bit-QAD](https://huggingface.co/brian920128/Muse-Glimmer-1.5-30B-W3-Mixed-3.7bit-QAD)
 - **More:** [Muse Glimmer 1.5 30B](docs/muse.md)
 
 </details>

@@ -16,6 +16,8 @@ MODEL_REVISION = "10be8b0abc62ea899ac715f7d9ad29517b203604"
 MODEL_CACHE_KEY = "models--meta-models--Muse-Glimmer-1.5-30B-NVFP4"
 MODEL_ARCHITECTURE = "MuseGlimmerForConditionalGeneration"
 PREFIX = "model.language_model"
+# HIBANA_MUSE_WEIGHTS=w3 (`fast`): the same model's language layers in 3-bit, NVFP4 and FP8, trained at those formats
+W3_PIN = ("brian920128/Muse-Glimmer-1.5-30B-W3-Mixed-3.7bit-QAD", "8f16c3979440eb41900a885bdd49b0e515af2bee")
 
 # Meta's DFlash2 draft: five sliding-window layers in NVFP4 (BF16 activations), a block of 16
 DRAFT_PINS = {"dflash2": ("meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant", "29586efd3008f8df8f0c6fd573ec283e3cd85e43")}
