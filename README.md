@@ -41,7 +41,8 @@ Any OpenAI client works against `http://127.0.0.1:30005/v1` and Anthropic client
 ## Models
 
 Pick a model and run its command. Hibana downloads the publisher's checkpoint from Hugging Face at a pinned revision,
-and for the Qwen models, Super and NemoChonk a calibrated 3-bit copy that the default `fast` profile decodes with.
+and for the Qwen models, Super and NemoChonk a calibrated 3-bit copy that the default `fast` profile decodes with
+(Muse Glimmer's `fast` serves mixed 3-bit weights instead).
 
 <details>
 <summary><h3><img src="https://cdn.jsdelivr.net/npm/@lobehub/icons-static-svg@1.102.0/icons/qwen-color.svg" width="24" height="24" alt=""> Qwen3.8-Flash-Next</h3></summary>
@@ -163,10 +164,11 @@ Meta's 30B dense model, trained for NVFP4, on one Spark.
 uv run hibana serve muse                # http://127.0.0.1:30012
 ```
 
-- **Download:** 19 GB, 20 GB more in `fast`, the default profile
+- **Download:** 39 GB, the model (19 GB) and the mixed 3-bit weights `fast` serves (20 GB; `--exact` and `--throughput` do without)
 - **Input:** text
 - **Draft:** [meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
-- **Checkpoint:** [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4); `fast`: [brian920128/Muse-Glimmer-1.5-30B-W3-Mixed-3.7bit-QAD](https://huggingface.co/brian920128/Muse-Glimmer-1.5-30B-W3-Mixed-3.7bit-QAD)
+- **Checkpoints:** [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4),
+  [mixed 3-bit weights](https://huggingface.co/brian920128/Muse-Glimmer-1.5-30B-W3-Mixed-3.7bit-QAD)
 - **More:** [Muse Glimmer 1.5 30B](docs/muse.md)
 
 </details>
@@ -181,6 +183,7 @@ Not sure which to pick? Side by side:
 | Inkling 2 Mini | 26B looped MoE, 3.4B active | 20 GB | 1 | | `hibana serve inkling` |
 | Qwen4-35B-A3B | 35B MoE, 3B active | 47 GB | 1 | with `HIBANA_VISION=1` | `hibana serve qwen4` |
 | NemoChonk-Nano-95B-A7B-Preview | 95B MoE, 7B active | 99 GB | 1 | with `HIBANA_VISION=1` | `hibana serve nemochonk` |
+| Muse Glimmer 1.5 30B | 30B dense | 39 GB | 1 | | `hibana serve muse` |
 
 ## Requirements
 
