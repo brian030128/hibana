@@ -50,13 +50,13 @@ SAMPLED_CANDIDATES, SAMPLED_TOP_K = 128, 64  # sampled rows: the vocabulary top-
 
 
 class AcceptGraphs:
-    def __init__(self, spec, verify_graphs):
+    def __init__(self, spec, verify_graphs, *, pool=None):
         self.spec, self.vg = spec, verify_graphs
         self.ex = spec.ex
         self.device = spec.device
         self.s = verify_graphs.s_len
         self.k = self.s - 1
-        self._pool = torch.cuda.graph_pool_handle()
+        self._pool = pool if pool is not None else torch.cuda.graph_pool_handle()
         self._st: dict[int, dict] = {}
         self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._decide: dict[int, torch.cuda.CUDAGraph] = {}  # sampled batches: the decision, then the commit graph
@@ -185,7 +185,7 @@ class AcceptGraphs:
                                            norm=vst["norm"][:n], tokens=vst["tokens"][:n], pages=vst["pages"][:n])
 
     def capture(self, log=None) -> None:
-        for b in self.vg.sizes:
+        for b in reversed(self.vg.sizes):
             st = self._static(b)
             self._st[b] = st
             self._graphs[b] = graph_set.capture(self._pool, lambda: self._counts_body(b, st))

@@ -95,18 +95,21 @@ class NemoChonkAttention(nn.Module):
 
         q_dim, kv_dim = self.num_heads * self.head_dim, self.num_kv_heads * self.head_dim
         if self.uses_w3(t):
-            qkv = w3.w3_linear(x, self.wqkv.w3)
+            if prequantized is not None and prequantized[1].dtype == torch.float32:
+                qkv = w3.w3_linear(prequantized[0], self.wqkv.w3, x_scale=prequantized[1])
+            else:
+                qkv = w3.w3_linear(x, self.wqkv.w3)
             q = qkv[:, :q_dim].view(t, self.num_heads, self.head_dim)
             k = qkv[:, q_dim : q_dim + kv_dim].view(t, self.num_kv_heads, self.head_dim)
             v = qkv[:, q_dim + kv_dim :].view(t, self.num_kv_heads, self.head_dim)
         elif self.wqkv is not None:
-            pq = prequantized if (prequantized is not None and self.can_prequantize_input()) else None
+            pq = prequantized if (prequantized is not None and prequantized[1].dtype == torch.uint8 and self.can_prequantize_input()) else None
             qkv = self.wqkv(x, prequantized=pq)
             q = qkv[:, :q_dim].view(t, self.num_heads, self.head_dim)
             k = qkv[:, q_dim : q_dim + kv_dim].view(t, self.num_kv_heads, self.head_dim)
             v = qkv[:, q_dim + kv_dim :].view(t, self.num_kv_heads, self.head_dim)
         else:
-            pq = prequantized if (prequantized is not None and self.can_prequantize_input()) else None
+            pq = prequantized if (prequantized is not None and prequantized[1].dtype == torch.uint8 and self.can_prequantize_input()) else None
             q = self.wq(x, prequantized=pq).view(t, self.num_heads, self.head_dim)
             k = self.wk(x, prequantized=pq).view(t, self.num_kv_heads, self.head_dim)
             v = self.wv(x, prequantized=pq).view(t, self.num_kv_heads, self.head_dim)

@@ -933,11 +933,13 @@ mxfp8_sm121_staged_kernel(
       for (int half = 0; half < 2; ++half) {
         const int m = m_warp0 + mt * 16 + g + half * 8;
         float h[4][2], amax = 0.0f;
+        if (m < M) {
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-          h[nt][0] = clamped_relu2_bf16_round(acc[mt][nt][2 * half], clamp_scale, inv_clamp_scale);
-          h[nt][1] = clamped_relu2_bf16_round(acc[mt][nt][2 * half + 1], clamp_scale, inv_clamp_scale);
-          amax = fmaxf(amax, fmaxf(h[nt][0], h[nt][1]));
+          for (int nt = 0; nt < 4; ++nt) {
+            h[nt][0] = clamped_relu2_bf16_round(acc[mt][nt][2 * half], clamp_scale, inv_clamp_scale);
+            h[nt][1] = clamped_relu2_bf16_round(acc[mt][nt][2 * half + 1], clamp_scale, inv_clamp_scale);
+            amax = fmaxf(amax, fmaxf(h[nt][0], h[nt][1]));
+          }
         }
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));

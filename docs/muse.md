@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5 30B
 
-`hibana serve muse` serves the text model of `meta-models/Muse-Glimmer-1.5-30B-NVFP4` on one Spark, on port 30010.
+`hibana serve muse` serves the text model of `meta-models/Muse-Glimmer-1.5-30B-NVFP4` on one Spark, on port 30012.
 `muse-glimmer` is an alias. The checkpoint and its drafter are pinned in `hibana/model/muse/config.py` and downloaded by
 the normal launcher.
 

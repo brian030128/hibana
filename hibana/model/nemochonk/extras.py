@@ -9,7 +9,7 @@ import torch
 
 from hibana.engine.upload import upload
 from hibana.kernels.dsa_indexer import INDEX_TOPK
-from hibana.kernels.sparse_mqa import alloc_splitk_workspace, verify_splits
+from hibana.kernels.sparse_mqa import HEAD_DIM, alloc_splitk_workspace, verify_splits
 
 
 @dataclass
@@ -38,6 +38,9 @@ class NemoChonkExtras:
         self.topk = t.indexer_budget or INDEX_TOPK
         self.num_q_heads = t.num_attention_heads
         self._scores_scratch: torch.Tensor | None = None
+        self._topk_buf: torch.Tensor | None = None
+        self._splitk_o_buf: torch.Tensor | None = None
+        self._splitk_lse_buf: torch.Tensor | None = None
 
     def variant(self, seqs) -> str:
         """Use 'dense' while every sequence's KV length fits within index_topk, else 'selecting'."""
@@ -70,12 +73,27 @@ class NemoChonkExtras:
         return self._side([(s_len, pages) for _, s_len, pages in seqs])
 
     def buffers(self, rows: int) -> NemoChonkSideInputs:
-        """Pre-allocate static CUDA graph workspaces for `rows` query rows."""
+        """Pre-allocate static CUDA graph workspaces for `rows` query rows (shared across non-overlapping graphs)."""
         d = self.device
         sms = torch.cuda.get_device_properties(d).multi_processor_count if d.type == "cuda" else 1
         splits = verify_splits(rows, sms)
-        ws = alloc_splitk_workspace(rows, splits, heads=self.num_q_heads, device=d) if d.type == "cuda" else None
-        return NemoChonkSideInputs(topk_out=torch.full((rows, self.topk), -1, dtype=torch.int32, device=d), splitk_workspace=ws, splits=splits)
+        need_topk = rows * self.topk
+        if self._topk_buf is None or self._topk_buf.numel() < need_topk:
+            self._topk_buf = torch.full((need_topk,), -1, dtype=torch.int32, device=d)
+        topk_out = self._topk_buf[:need_topk].view(rows, self.topk)
+        ws = None
+        if d.type == "cuda":
+            need_o = rows * splits * self.num_q_heads * HEAD_DIM
+            need_lse = rows * splits * self.num_q_heads
+            if self._splitk_o_buf is None or self._splitk_o_buf.numel() < need_o:
+                self._splitk_o_buf = torch.empty((need_o,), dtype=torch.float32, device=d)
+            if self._splitk_lse_buf is None or self._splitk_lse_buf.numel() < need_lse:
+                self._splitk_lse_buf = torch.empty((need_lse,), dtype=torch.float32, device=d)
+            ws = (
+                self._splitk_o_buf[:need_o].view(rows, splits, self.num_q_heads, HEAD_DIM),
+                self._splitk_lse_buf[:need_lse].view(rows, splits, self.num_q_heads),
+            )
+        return NemoChonkSideInputs(topk_out=topk_out, splitk_workspace=ws, splits=splits)
 
     def fill(self, side: NemoChonkSideInputs, reqs, drafts: torch.Tensor | None, seqs, rows: int, columns=None) -> None:
         return None
@@ -88,8 +106,8 @@ class NemoChonkExtras:
         if capacity > self.topk:
             shared = self._scores_scratch
             if shared is None or shared.shape[1] < capacity:
-                # Share one <=16 MiB scratch across all decode/verify graph buckets (replays never overlap).
-                cap_rows = max(1, (16 << 20) // (4 * max(1, capacity)))
+                # Share one <=32 MiB scratch across all decode/verify graph buckets (replays never overlap).
+                cap_rows = max(1, (32 << 20) // (4 * max(1, capacity)))
                 shared = self._scores_scratch = torch.empty((cap_rows, capacity), dtype=torch.float32, device=self.device)
             scratch = side.scores_scratch = shared
         return dataclasses.replace(side, kv_indices=kv_indices, kv_indptr=kv_indptr, row_seq=row_seq, max_len=capacity, selecting=True, scores_scratch=scratch)

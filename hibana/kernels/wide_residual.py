@@ -33,12 +33,12 @@ def wide_write_read_norm(
     retention_logit: torch.Tensor | None = None,
     max_forget: float = 0.1,
     store_normed1: bool = True,
-    quantize1: bool = False,
+    quantize1: bool | str = False,
     read_logit2: torch.Tensor | None = None,
     weight2: torch.Tensor | None = None,
     eps2: float = 1e-5,
     store_normed2: bool = True,
-    quantize2: bool = False,
+    quantize2: bool | str = False,
     swizzle_scales: bool = True,
     inplace_write: bool = False,
 ) -> tuple[
@@ -70,9 +70,12 @@ def wide_write_read_norm(
         new_streams = streams
         wl = rl = upd = ext = None
 
-    def _alloc_read(store: bool, quant: bool):
+    def _alloc_read(store: bool, quant: bool | str):
         out = torch.empty((t, d), dtype=torch.bfloat16, device=dev) if store else None
-        if quant:
+        if quant == "w3":
+            q = torch.empty((t, d), dtype=torch.float8_e4m3fn, device=dev)
+            s = torch.empty((t, d // 32), dtype=torch.float32, device=dev)
+        elif quant:
             q = torch.empty((t, d), dtype=torch.float8_e4m3fn, device=dev)
             if swizzle_scales:
                 assert (d // 32) % 4 == 0, "swizzled scales need a group count divisible by 4"

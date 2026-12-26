@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from hibana.engine.config import REASONING_EFFORTS, former_names
+from hibana.v1 import registry
 
 
 CHECKOUT = Path(__file__).resolve().parents[2]  # the repository root when hibana is installed editable
@@ -26,10 +27,11 @@ ALIASES = {"27b": "qwen38", "27B": "qwen38", "qwen38": "qwen38", "qwen3.8-27b": 
            "inkling": "inkling", "inkling-2-mini": "inkling", "Inkling": "inkling",
            "qwen4": "qwen4", "qwen4-35b": "qwen4", "Qwen4": "qwen4", "35b": "qwen4", "35B": "qwen4",
            "nemochonk": "nemochonk", "NemoChonk": "nemochonk", "nemochonk-95b": "nemochonk",
+           "glm54": "glm54", "glm-5.4": "glm54", "glm5.4": "glm54", "GLM-5.4": "glm54",
            "muse": "muse", "muse-glimmer": "muse", "Muse": "muse"}
-TARGET_CHOICES = ("27b", "flashnext", "nemotron", "inkling", "qwen4", "nemochonk", "muse", "qwen38", "flash-next",
-                  "nemotron-super", "inkling-2-mini", "qwen4-35b", "35b", "nemochonk-95b", "muse-glimmer")
-SERVED = ("27b", "flashnext", "nemotron", "inkling", "qwen4", "nemochonk", "muse")  # one name per target, in the order `status`, `stop` and the clients look
+TARGET_CHOICES = ("27b", "flashnext", "nemotron", "inkling", "qwen4", "nemochonk", "glm54", "muse", "qwen38", "flash-next",
+                  "nemotron-super", "inkling-2-mini", "qwen4-35b", "35b", "nemochonk-95b", "glm-5.4", "glm5.4", "muse-glimmer")
+SERVED = ("27b", "flashnext", "nemotron", "inkling", "qwen4", "nemochonk", "glm54", "muse")  # one name per target, in the order `status`, `stop` and the clients look
 SERVE_HINT = "hibana serve " + ", ".join(SERVED[:-1]) + " or " + SERVED[-1]  # what to run when nothing is serving
 
 # What each target serves when nothing else says so (port, service, drafter: the HIBANA_* keys), and what the launcher
@@ -80,8 +82,9 @@ TARGET_SETTINGS = {
                   "fp8_kv_only": True},
     # Meta's DFlash2 draft (a block of 15 after the anchor), one Spark, text only. No layer is recurrent: verification
     # keeps no state (snapshots)
-    "muse": {"HIBANA_SERVICE": "hibana-muse", "HIBANA_PORT": "30010", "HIBANA_PROPOSER": "dflash2", "HIBANA_SPEC": "15",
+    "muse": {"HIBANA_SERVICE": "hibana-muse", "HIBANA_PORT": "30012", "HIBANA_PROPOSER": "dflash2", "HIBANA_SPEC": "15",
              "HIBANA_VERIFY_STATE": "snapshots", "HIBANA_DRAFT": "pinned", "HIBANA_DRAFT_PRECISION": "bf16"},
+    **{name: registry.settings(name).DEFAULTS for name in registry.ENGINES},
 }
 # The recurrent-state formats each recurrence stores (HIBANA_SSM_STATE, cache/ssm_format.py): the per-window integer
 # formats on GDN and Mamba-2, Mamba-2's FP16 with stochastic rounding, and FP32 on GDP.
@@ -124,6 +127,8 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
             # with 15 drafts, 232.9 / 223.3 with 7, 223.8 / 218.3 with 5; at 16 284.7 / 280.9, 391.9 / 371.5, 383.5 / 364.1
             p.update(HIBANA_MAX_BATCH="16", HIBANA_SPEC_DEPTHS="8:7,16:7")
         return p
+    if target in registry.ENGINES:
+        return registry.profile(target, profile, experts=flashnext_experts, tp=tp, proposer=proposer)
     if target == "inkling":
         if profile not in PROFILE_NAMES:
             raise ValueError(f"unknown serving profile {profile!r} (choose from {', '.join(PROFILE_NAMES)})")
@@ -361,8 +366,10 @@ def nemochonk_defaults(profile: str) -> dict[str, str]:
         "HIBANA_MOE_BUDGET": "0",
         "HIBANA_NEMOCHONK_LM_HEAD": "bf16",
         "HIBANA_NEMOCHONK_TRUNK": "nf12",
-        # drafts only: every drafted token is still verified by the target, so the 2-bit head leaves the output as it was
+        # drafts only: every drafted token is still verified by the target (and exact rejection sampling preserves
+        # the target distribution identically), so neither changes exact greedy or sampled output distributions
         "HIBANA_DRAFT_HEAD": "w2",
+        "HIBANA_MTP_SAMPLE": "1",
         "HIBANA_MAX_BATCH": "4",
         "HIBANA_SPEC": "3",
         "HIBANA_SSD": "1",
@@ -398,7 +405,8 @@ def nemochonk_defaults(profile: str) -> dict[str, str]:
     if profile == "throughput":
         p.update(
             HIBANA_MAX_BATCH="16",
-            HIBANA_SPEC_DEPTHS="2:5,4:4,8:3,16:3",
+            HIBANA_SPEC_DEPTHS="2:5,4:4,8:4,16:3",
+            HIBANA_SPEC_ADAPTIVE_BATCH="16",
         )
     return p
 
@@ -410,7 +418,7 @@ def target_name(name: str | None) -> str:
     try:
         return ALIASES[name or "qwen38"]
     except KeyError:
-        raise ValueError(f"unknown target {name!r} (choose 27b, flashnext, nemotron, inkling, qwen4, nemochonk or muse)") from None
+        raise ValueError(f"unknown target {name!r} (choose 27b, flashnext, nemotron, inkling, qwen4, nemochonk, glm54 or muse)") from None
 
 
 def model_config(name: str):
@@ -427,6 +435,8 @@ def model_config(name: str):
         from hibana.model.nemochonk import config as c
     elif name == "muse":
         from hibana.model.muse import config as c
+    elif name in registry.ENGINES:
+        return registry.settings(name).config
     else:
         from hibana.model import qwen38_config as c
     return c
@@ -505,6 +515,10 @@ class Settings:
     draft_dir: Path | None          # a DFlash2 checkpoint to serve; None: the pinned publisher draft
     ssd: Path | None                # the SSD tier's directory when HIBANA_SSD=1
     warnings: list[str] = field(default_factory=list)
+    https: bool = False
+    ssl_certfile: Path | None = None
+    ssl_keyfile: Path | None = None
+    ssl_ca_certs: Path | None = None
 
     def get(self, key: str, default: str = "") -> str:
         return self.values.get(key) or default
@@ -526,15 +540,20 @@ class Settings:
         return self.results / "w3-checkpoints"
 
     @property
+    def scheme(self) -> str:
+        return "https" if self.https else "http"
+
+    @property
     def url(self) -> str:
-        return f"http://127.0.0.1:{self.port}"
+        return f"{self.scheme}://127.0.0.1:{self.port}"
 
     def log_file(self, name: str | None = None) -> Path:
         return self.results / "logs" / f"{name or self.service}.log"
 
     def engine_env(self, w3_checkpoint: Path | None) -> dict[str, str]:
-        """The engine's HIBANA_* environment: every resolved setting, with the launcher's own choices applied."""
-        env = {k: v for k, v in self.values.items() if k.startswith("HIBANA_") and v != ""}
+        """The engine's HIBANA_* (and GLM54_*) environment: every resolved setting, with the launcher's own choices applied."""
+        prefixes = ("HIBANA_", "GLM54_") if self.target == "glm54" else ("HIBANA_",)
+        env = {k: v for k, v in self.values.items() if k.startswith(prefixes) and v != ""}
         for k in ("HIBANA_DRAFT", "HIBANA_TRACES", "HIBANA_W3_CHECKPOINT", "HIBANA_SSD_DIR", "HIBANA_CONFIG_FILE"):
             env.pop(k, None)
         env.update(HIBANA_TARGET=self.target, HIBANA_PROFILE=self.profile, HIBANA_HF_CACHE=str(self.hf_cache),
@@ -551,6 +570,16 @@ class Settings:
             env["HIBANA_SSD_DIR"] = str(self.ssd)
         elif self.parallel_draft and env.get("HIBANA_HIDRAFT") != "0":  # the draft pages' file sits there with the tier off too: this target's own
             env["HIBANA_SSD_DIR"] = str(Path(self.values.get("HIBANA_SSD_DIR") or self.results / "ssd" / self.target))
+        if self.https:
+            env["HIBANA_HTTPS"] = "1"
+        else:
+            env.pop("HIBANA_HTTPS", None)
+        if self.ssl_certfile is not None:
+            env["HIBANA_SSL_CERTFILE"] = str(self.ssl_certfile)
+        if self.ssl_keyfile is not None:
+            env["HIBANA_SSL_KEYFILE"] = str(self.ssl_keyfile)
+        if self.ssl_ca_certs is not None:
+            env["HIBANA_SSL_CA_CERTS"] = str(self.ssl_ca_certs)
         return env
 
     def engine_args(self, tp: int = 1) -> list[str]:
@@ -570,6 +599,14 @@ class Settings:
             args += ["--draft", str(self.draft_dir)]
         if self.traces is not None:
             args += ["--traces", str(self.traces), "--traces-max-mib", self.get("HIBANA_TRACES_MAX_MIB", "32768")]
+        if self.https:
+            args.append("--https")
+        if self.ssl_certfile is not None:
+            args += ["--ssl-certfile", str(self.ssl_certfile)]
+        if self.ssl_keyfile is not None:
+            args += ["--ssl-keyfile", str(self.ssl_keyfile)]
+        if self.ssl_ca_certs is not None and (self.https or self.ssl_certfile is not None):
+            args += ["--ssl-ca-certs", str(self.ssl_ca_certs)]
         if tp > 1:
             args += ["--tp", str(tp)]
         return args
@@ -600,15 +637,18 @@ def _check(cond: bool, message: str) -> None:
 
 
 def resolve(target: str | None = None, profile: str | None = None, overrides: dict[str, str] | None = None,
-            env: dict[str, str] | None = None, *, traces: bool = False, tp: int = 1) -> Settings:
+            env: dict[str, str] | None = None, *, traces: bool = False, tp: int | None = None) -> Settings:
     """One target's settings. `overrides` are command-line choices (HIBANA_* names); `traces` turns recording on (as does
     HIBANA_TRACES naming a directory)."""
     env = legacy_names(os.environ if env is None else env)
     file_values = read_config_file(config_file(env), env)
-    user = {**file_values, **{k: v for k, v in env.items() if k.startswith("HIBANA_")}}
+    user = {**file_values, **{k: v for k, v in env.items() if k.startswith(("HIBANA_", "GLM54_"))}}
     name = target_name(target or (overrides or {}).get("HIBANA_TARGET") or user.get("HIBANA_TARGET"))
+    if name != "glm54":
+        user = {k: v for k, v in user.items() if not k.startswith("GLM54_")}
+    tp = tp if tp is not None else TARGET_SETTINGS[name].get("default_tp", 1)
     values: dict[str, str] = {}
-    values.update({k: v for k, v in TARGET_SETTINGS[name].items() if k.startswith("HIBANA_")})
+    values.update({k: v for k, v in TARGET_SETTINGS[name].items() if k.startswith(("HIBANA_", "GLM54_"))})
     values.update(overrides or {})
     values.update({k: v for k, v in user.items() if v != "" and k not in (overrides or {})})
     values["HIBANA_TARGET"] = name
@@ -636,6 +676,8 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     if defaults.get("HIBANA_SPEC_POLICY") == values.get("HIBANA_SPEC_POLICY") == "budget" and values.get("HIBANA_SPEC") == "0" \
             and "HIBANA_SPEC_POLICY" not in {**user, **(overrides or {})}:
         values.pop("HIBANA_SPEC_POLICY")  # plain decode: the profile's adaptive verification has nothing to verify
+    if name in registry.ENGINES:
+        registry.settings(name).apply_defaults(values, {**user, **(overrides or {})})
     values["HIBANA_PROFILE"] = profile
 
     home = Path(env.get("HOME") or Path.home())
@@ -735,9 +777,12 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
                "each other: the budget decides each request's depth itself")
     max_context = int(values.get("HIBANA_MAX_CONTEXT") or DEFAULT_CONTEXT)
     _check(2 <= max_context <= DEFAULT_CONTEXT, f"HIBANA_MAX_CONTEXT must be in [2, {DEFAULT_CONTEXT}]")
+    if name in registry.ENGINES:
+        found = list(registry.settings(name).problems(values, tp=tp))
+        _check(not found, "; ".join(found))
     if tp > 1:
-        _check(name in ("qwen38", "flashnext", "qwen4", "nemotron"),
-               "tensor parallel serves the 27B, Flash-Next, Qwen4 and Nemotron (Inkling and NemoChonk serve on one Spark)")
+        _check(name in ("qwen38", "flashnext", "qwen4", "nemotron", "glm54"),
+               "tensor parallel serves the 27B, Flash-Next, Qwen4, Nemotron and GLM-5.4 (Inkling and NemoChonk serve on one Spark)")
         _check(name != "nemotron" or values.get("HIBANA_W3_DECODE") == "1",
                "Nemotron serves tensor-parallel with its 3-bit experts (fast, throughput): exact serves on one Spark")
         _check(not (name == "qwen38" and spec and proposer == "mtp"),
@@ -762,7 +807,18 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     ssd = (path(values.get("HIBANA_SSD_DIR") or results / "ssd" / name)  # the same path on each Spark; one store per target
            if values.get("HIBANA_SSD") == "1" else None)
 
+    _check(values.get("HIBANA_HTTPS", "0") in ("0", "1"), "HIBANA_HTTPS must be 0 or 1")
+    cert_raw = values.get("HIBANA_SSL_CERTFILE", "")
+    key_raw = values.get("HIBANA_SSL_KEYFILE", "")
+    ca_raw = values.get("HIBANA_SSL_CA_CERTS", "")
+    _check(bool(cert_raw) == bool(key_raw), "HIBANA_SSL_CERTFILE and HIBANA_SSL_KEYFILE must be set together")
+    ssl_certfile = path(cert_raw).resolve() if cert_raw else None
+    ssl_keyfile = path(key_raw).resolve() if key_raw else None
+    ssl_ca_certs = path(ca_raw).resolve() if ca_raw else None
+    https = values.get("HIBANA_HTTPS") == "1" or ssl_certfile is not None
+
     return Settings(target=name, profile=profile, values=values, port=int(values["HIBANA_PORT"]),
                     host=values.get("HIBANA_HOST", "127.0.0.1"), service=values["HIBANA_SERVICE"], results=results,
                     hf_cache=hf_cache, model_cache=model_cache, max_context=max_context, traces=trace_dir,
-                    draft_dir=draft_dir, ssd=ssd)
+                    draft_dir=draft_dir, ssd=ssd, https=https, ssl_certfile=ssl_certfile,
+                    ssl_keyfile=ssl_keyfile, ssl_ca_certs=ssl_ca_certs)

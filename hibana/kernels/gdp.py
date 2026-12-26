@@ -148,6 +148,7 @@ def gdp_decode_prep(
     steps: int = 1,
     inplace_conv: bool = False,
     db_in: torch.Tensor | None = None,
+    compact_raw: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused width-4 SiLU causal conv1d update + `hidden @ w_decay_beta.T` (or precomputed `db_in`) for decode & verify.
 
@@ -167,6 +168,7 @@ def gdp_decode_prep(
         steps,
         inplace_conv,
         db_in,
+        compact_raw,
     )
     t = qkv_conv.shape[0]
     decay = db[:, :num_heads]
@@ -252,6 +254,53 @@ def gdp_verify(
     )
 
 
+def gdp_recurrence_w3(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    z: torch.Tensor,
+    o_norm_weight: torch.Tensor,
+    decay: torch.Tensor,
+    beta_logits: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state: torch.Tensor,
+    state_indices: torch.Tensor,
+    *,
+    inplace_update: bool,
+    scale: float | None = None,
+    eps: float = 1e-5,
+    intermediate_state_indices: torch.Tensor | None = None,
+    cache_ring: bool = False,
+    replayssm_rawk: torch.Tensor | None = None,
+    replayssm_rawv: torch.Tensor | None = None,
+    replayssm_g: torch.Tensor | None = None,
+    replayssm_beta: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused GDP decode/verify recurrence + `rms_norm_gated_w3` (`group_size=64`) -> `(q_e4m3, fp32_scale)`."""
+    if scale is None:
+        scale = q.shape[-1] ** -0.5
+    idx = _as_i32(state_indices)
+    z2 = z.reshape(-1, z.shape[-1])
+    if z2.stride(-1) != 1 or z2.stride(0) % 8 != 0 or (z2.data_ptr() & 15) != 0:
+        z2 = z2.contiguous()
+    w = o_norm_weight if (o_norm_weight.is_contiguous() and (o_norm_weight.data_ptr() & 15) == 0) else o_norm_weight.contiguous()
+    ring_idx = (
+        _as_i32(intermediate_state_indices if intermediate_state_indices is not None else torch.arange(idx.numel(), dtype=torch.int32, device=q.device))
+        if cache_ring
+        else None
+    )
+    return _module().gdp_recurrence_w3(
+        q, k, v, z2, w, decay, beta_logits, A_log, dt_bias, float(scale), float(eps),
+        state, idx, bool(inplace_update),
+        replayssm_rawk if cache_ring else None,
+        replayssm_rawv if cache_ring else None,
+        replayssm_g if cache_ring else None,
+        replayssm_beta if cache_ring else None,
+        ring_idx,
+    )
+
+
 def gdp_commit(
     state: torch.Tensor,
     raw_k: torch.Tensor,
@@ -265,29 +314,41 @@ def gdp_commit(
     _module().gdp_commit(state, raw_k, raw_v, gates, betas, _as_i32(slots), _as_i32(counts))
 
 
+class _ReplayInputs(dict):
+    """Per-layer `gdp_verify` kwargs map carrying `compact_conv` metadata without polluting `**layer_inputs[lid]`."""
+
+    def __init__(self, mapping: dict, *, compact_conv: bool = False):
+        super().__init__(mapping)
+        self.compact_conv = compact_conv
+
+
 class AcceptedState:
     """Bounded verify replay ring for U=3 GDP, compatible with `hibana/engine/spec.py`."""
 
-    def __init__(self, pool, batch: int, steps: int, key_heads: int, num_householder: int = 3):
+    def __init__(self, pool, batch: int, steps: int, key_heads: int, num_householder: int = 3, *, compact_conv: bool = False):
         layers, _, hv, v, k = pool.ssm_all.shape
         device = pool.ssm_all.device
         self.batch = batch
         self.steps = steps
         self.num_householder = num_householder
+        self.compact_conv = bool(compact_conv) and device.type == "cuda"
         self.raw_k = torch.empty((layers, batch, key_heads, steps, num_householder, k), dtype=torch.bfloat16, device=device)
         self.raw_v = torch.empty((layers, batch, hv, steps, num_householder, v), dtype=torch.bfloat16, device=device)
         self.gates = torch.empty((layers, batch, hv, steps), dtype=torch.float32, device=device)
         self.betas = torch.empty((layers, batch, hv, steps, num_householder), dtype=torch.float32, device=device)
-        self.layer_inputs = {
-            lid: dict(
-                cache_ring=True,
-                replayssm_rawk=self.raw_k[j],
-                replayssm_rawv=self.raw_v[j],
-                replayssm_g=self.gates[j],
-                replayssm_beta=self.betas[j],
-            )
-            for j, lid in enumerate(pool.layer_ids)
-        }
+        self.layer_inputs = _ReplayInputs(
+            {
+                lid: dict(
+                    cache_ring=True,
+                    replayssm_rawk=self.raw_k[j],
+                    replayssm_rawv=self.raw_v[j],
+                    replayssm_g=self.gates[j],
+                    replayssm_beta=self.betas[j],
+                )
+                for j, lid in enumerate(pool.layer_ids)
+            },
+            compact_conv=self.compact_conv,
+        )
 
     @property
     def bytes(self) -> int:
@@ -308,8 +369,20 @@ class AcceptedState:
             and conv_all.shape[0] == conv_windows_all.shape[0] and conv_all.shape[2:] == conv_windows_all.shape[3:]
             and conv_all.dtype == conv_windows_all.dtype
         ):
+            if self.compact_conv:
+                raise ValueError("compact_conv commit_conv requires matching CUDA conv_all and conv_windows_all layouts")
             return False
         if slots.numel() == 0:
+            return True
+        if self.compact_conv:
+            if not (conv_all.stride(3) == 1 and conv_all.stride(2) == 3 and conv_windows_all[0].is_contiguous() and conv_all.shape[3] == 3):
+                raise ValueError(
+                    f"compact_conv commit_conv requires contiguous [L, B, steps, D, 3] windows and stride-(..., 3, 1) conv_all, "
+                    f"got conv_all.shape={tuple(conv_all.shape)} conv_all.stride={conv_all.stride()}"
+                )
+            layers, batch, steps, dim, _ = conv_windows_all.shape
+            raw_x = conv_windows_all.as_strided((layers, batch, steps, dim), (conv_windows_all.stride(0), steps * dim, dim, 1))
+            _module().gdp_commit_conv_raw(conv_all, raw_x, _as_i32(slots), _as_i32(counts))
             return True
         if not (conv_all[0, 0].is_contiguous() and conv_windows_all[0, 0, 0].is_contiguous()):
             return False
@@ -336,3 +409,23 @@ def rms_norm_gated(
         z2 = z2.contiguous()
     w = weight if weight.is_contiguous() else weight.contiguous()
     return _module().rms_norm_gated(x2, z2, w, group_size, float(eps)).reshape(shape)
+
+
+def rms_norm_gated_w3(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    group_size: int = 64,
+    eps: float = 1e-5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused `rms_norm_gated` (`group_size=64`) + bit-exact W3 per-32 E4M3 quantization `(q, fp32_scale)`."""
+    x2 = x.reshape(-1, x.shape[-1])
+    z2 = z.reshape(-1, z.shape[-1])
+    if x2.stride(-1) != 1 or x2.stride(0) % 8 != 0 or (x2.data_ptr() & 15) != 0:
+        x2 = x2.contiguous()
+    if z2.stride(-1) != 1 or z2.stride(0) % 8 != 0 or (z2.data_ptr() & 15) != 0:
+        z2 = z2.contiguous()
+    w = weight if (weight.is_contiguous() and (weight.data_ptr() & 15) == 0) else weight.contiguous()
+    assert group_size == 64 and x2.shape[-1] % 64 == 0
+    return _module().rms_norm_gated_w3(x2, z2, w, float(eps))

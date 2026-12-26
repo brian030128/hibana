@@ -552,7 +552,7 @@ def test_nemochonk_profiles_and_lm_head_resolution(env):
     assert ex.get("HIBANA_NEMOCHONK_TRUNK") == "nf12"
     assert ex.get("HIBANA_ACCEPT_DEFAULT") == "off" and ex.get("HIBANA_ACCEPT_SOFT") == "0"
     assert (ex.get("HIBANA_DEVICE_ACCEPT"), ex.get("HIBANA_MOE_KEEP"), ex.get("HIBANA_MOE_BUDGET")) == ("0", "0", "0")
-    assert (ex.get("HIBANA_SPEC"), ex.get("HIBANA_MAX_BATCH"), ex.get("HIBANA_DRAFT_HEAD")) == ("3", "4", "w2")
+    assert (ex.get("HIBANA_SPEC"), ex.get("HIBANA_MAX_BATCH"), ex.get("HIBANA_DRAFT_HEAD"), ex.get("HIBANA_MTP_SAMPLE")) == ("3", "4", "w2", "1")
     assert ex.spec == 3
 
     fast = resolve(env, "nemochonk")
@@ -573,8 +573,9 @@ def test_nemochonk_profiles_and_lm_head_resolution(env):
     tp_prof = resolve(env, "nemochonk", "throughput")
     assert tp_prof.spec == 6 and tp_prof.get("HIBANA_MAX_BATCH") == "16"
     assert tp_prof.get("HIBANA_W3_DECODE") == "1"
-    assert tp_prof.get("HIBANA_SPEC_DEPTHS") == "2:5,4:4,8:3,16:3"
+    assert tp_prof.get("HIBANA_SPEC_DEPTHS") == "2:5,4:4,8:4,16:3"
     assert tp_prof.get("HIBANA_SPEC_STEP_COST") == "0.10"
+    assert tp_prof.get("HIBANA_SPEC_ADAPTIVE_BATCH") == "16"
     assert tp_prof.get("HIBANA_NEMOCHONK_LM_HEAD") == "w3"
     assert tp_prof.get("HIBANA_NEMOCHONK_TRUNK") == "fp8"
     assert (ex.get("HIBANA_STABLE_NUMERICS"), fast.get("HIBANA_STABLE_NUMERICS"), tp_prof.get("HIBANA_STABLE_NUMERICS")) == ("1", "0", "0")
@@ -582,13 +583,13 @@ def test_nemochonk_profiles_and_lm_head_resolution(env):
 
     # Clamping HIBANA_MAX_BATCH / HIBANA_SPEC updates HIBANA_SPEC_DEPTHS cleanly.
     capped = resolve(env, "nemochonk", "throughput", overrides={"HIBANA_MAX_BATCH": "8", "HIBANA_SPEC": "4"})
-    assert capped.get("HIBANA_SPEC_DEPTHS") == "2:4,4:4,8:3"
+    assert capped.get("HIBANA_SPEC_DEPTHS") == "2:4,4:4,8:4"
 
 
 def test_muse_serves_its_dflash2_draft_exactly_with_nvfp4_kv(env):
     for profile in ("exact", "fast", "throughput"):
         s = resolve(env, "muse", profile)
-        assert (s.target, s.port, s.proposer, s.get("HIBANA_SPEC")) == ("muse", 30010, "dflash2", "15")
+        assert (s.target, s.port, s.proposer, s.get("HIBANA_SPEC")) == ("muse", 30012, "dflash2", "15")
         assert (s.get("HIBANA_KV_FORMAT"), s.get("HIBANA_VERIFY_STATE"), s.get("HIBANA_W3_DECODE")) == ("nvfp4", "snapshots", "0")
         assert s.get("HIBANA_ACCEPT_DEFAULT") == "off" and float(s.get("HIBANA_ACCEPT_SOFT")) == 0  # no lossy option
     for wrong in ({"HIBANA_PROPOSER": "mtp"}, {"HIBANA_W3_DECODE": "1"}, {"HIBANA_DRAFT_PRECISION": "fp8"}, {"HIBANA_VERIFY_STATE": "reconstruct"}):

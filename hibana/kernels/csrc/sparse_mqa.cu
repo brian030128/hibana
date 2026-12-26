@@ -226,9 +226,9 @@ __global__ void __launch_bounds__(128) sparse_mqa_splitk_kernel(
   // Shared memory layout:
   //   smem_q: [16, Q_PITCH] bf16 (8448 B)
   //   smem_s: [16, S_PITCH] float (2304 B) -- reused for smem_p0, smem_p1 (2560 B)
-  //   smem_scales: [BN, 4] float (512 B)
+  //   smem_scales: [STAGES, BN, 4] float (1024 B)
   //   smem_alpha: [16] float (64 B)
-  //   smem_valid: [BN] uint8 (32 B)
+  //   smem_valid: [STAGES, BN] uint8 (64 B)
   //   smem_ptrs: [STAGES * BN * (1 or 2)] void*
   //   If IS_FP8:
   //     raw_kv[STAGES][BN * FP8_ROW_BYTES] (33792 B) -- stage is reused in-place for v_bf16[BN, V_PITCH]
@@ -241,9 +241,9 @@ __global__ void __launch_bounds__(128) sparse_mqa_splitk_kernel(
   __nv_bfloat16* smem_p0 = reinterpret_cast<__nv_bfloat16*>(smem_s);
   __nv_bfloat16* smem_p1 = smem_p0 + HQ * P_PITCH;
   float* smem_scales = smem_s + ((HQ * S_PITCH * 4 > HQ * P_PITCH * 2 * 2) ? (HQ * S_PITCH) : (HQ * P_PITCH));
-  float* smem_alpha = smem_scales + BN * 4;
+  float* smem_alpha = smem_scales + STAGES * BN * 4;
   uint8_t* smem_valid = reinterpret_cast<uint8_t*>(smem_alpha + HQ);
-  uintptr_t ptr_addr = (reinterpret_cast<uintptr_t>(smem_valid + BN) + 7) & ~uintptr_t(7);
+  uintptr_t ptr_addr = (reinterpret_cast<uintptr_t>(smem_valid + STAGES * BN) + 7) & ~uintptr_t(7);
   const void** smem_ptrs = reinterpret_cast<const void**>(ptr_addr);
   uintptr_t tail_addr = (ptr_addr + static_cast<size_t>(STAGES * BN * (IS_FP8 ? 1 : 2)) * sizeof(void*) + 15) & ~uintptr_t(15);
   uint8_t* stage_buf = reinterpret_cast<uint8_t*>(tail_addr);
@@ -313,34 +313,39 @@ __global__ void __launch_bounds__(128) sparse_mqa_splitk_kernel(
         const int64_t pg = (page_size == 1) ? slot : (slot / page_size);
         const int64_t off = (page_size == 1) ? 0 : (slot % page_size);
         if constexpr (IS_FP8) {
-          smem_ptrs[stage * BN + tid] = fp8_cache + pg * fp8_s0 + off * fp8_s1;
+          const uint8_t* ptr = fp8_cache + pg * fp8_s0 + off * fp8_s1;
+          smem_ptrs[stage * BN + tid] = ptr;
+          smem_valid[stage * BN + tid] = 1;
+          cp_async16(smem_scales + (stage * BN + tid) * 4, ptr + 512, true);
         } else {
           smem_ptrs[stage * (2 * BN) + tid] = k_pool + pg * kp_s0 + off * kp_s1;
           smem_ptrs[stage * (2 * BN) + BN + tid] = v_pool + pg * vp_s0 + off * vp_s1;
+          smem_valid[stage * BN + tid] = 1;
         }
       } else {
         if constexpr (IS_FP8) {
           smem_ptrs[stage * BN + tid] = nullptr;
+          smem_valid[stage * BN + tid] = 0;
+          cp_async16(smem_scales + (stage * BN + tid) * 4, fp8_cache, false);
         } else {
           smem_ptrs[stage * (2 * BN) + tid] = nullptr;
           smem_ptrs[stage * (2 * BN) + BN + tid] = nullptr;
+          smem_valid[stage * BN + tid] = 0;
         }
       }
     }
     __syncthreads();
     if constexpr (IS_FP8) {
       uint8_t* dst_stage = stage_buf + stage * BN * FP8_ROW_BYTES;
-      // Each of BN=32 rows has 33 chunks of 16 bytes -> 1056 chunks; 128 threads -> 9 iterations.
+      // 1 full warp per row (32 lanes x 16B = 512B contiguous burst -> 100% coalesced, 0 div/mod).
+      // 4 warps x 8 iterations = 32 rows.
 #pragma unroll
-      for (int i = 0; i < 9; ++i) {
-        const int e = tid + i * 128;
-        if (e >= BN * 33) break;
-        const int r = e / 33;
-        const int c = e % 33;
+      for (int i = 0; i < 8; ++i) {
+        const int r = warp + i * 4;
         const uint8_t* base_p = static_cast<const uint8_t*>(smem_ptrs[stage * BN + r]);
         const bool ok = (base_p != nullptr);
-        const uint8_t* src = ok ? (base_p + c * 16) : fp8_cache;
-        cp_async16(dst_stage + r * FP8_ROW_BYTES + c * 16, src, ok);
+        const uint8_t* src = ok ? (base_p + lane * 16) : fp8_cache;
+        cp_async16(dst_stage + r * FP8_ROW_BYTES + lane * 16, src, ok);
       }
     } else {
       __nv_bfloat16* k_dst = reinterpret_cast<__nv_bfloat16*>(stage_buf) + stage * BN * Q_PITCH;
@@ -378,26 +383,12 @@ __global__ void __launch_bounds__(128) sparse_mqa_splitk_kernel(
     }
     __syncthreads();
 
-    // Record validity for this tile safely after previous iteration finished using smem_valid.
-    if (tid < BN) {
-      const bool ok = IS_FP8 ? (smem_ptrs[stage * BN + tid] != nullptr)
-                             : (smem_ptrs[stage * (2 * BN) + tid] != nullptr);
-      smem_valid[tid] = ok ? 1 : 0;
-      if constexpr (IS_FP8) {
-        const uint8_t* raw_row = stage_buf + stage * BN * FP8_ROW_BYTES + tid * FP8_ROW_BYTES;
-        float4 sc = ok ? *reinterpret_cast<const float4*>(raw_row + 512) : make_float4(0.f, 0.f, 0.f, 0.f);
-        *reinterpret_cast<float4*>(smem_scales + tid * 4) = sc;
-      }
+    const uint8_t* cur_valid = smem_valid + stage * BN;
+    const float* cur_scales = smem_scales + stage * BN * 4;
+    if (__ballot_sync(0xffffffffu, cur_valid[lane] != 0) == 0u) {
+      __syncthreads();
+      continue;
     }
-    __syncthreads();
-
-    // Quick skip if no valid entries in this tile (common for -1 padded tails).
-    bool any_valid = false;
-#pragma unroll
-    for (int r = 0; r < BN; ++r) {
-      if (smem_valid[r]) { any_valid = true; break; }
-    }
-    if (!any_valid) continue;
 
     // 1. Q @ K^T: each warp handles 8 keys (n0 = warp * 8).
     const int n0 = warp * 8;
@@ -430,12 +421,12 @@ __global__ void __launch_bounds__(128) sparse_mqa_splitk_kernel(
 
       const int c0 = n0 + tid_in_grp * 2;
       const int c1 = c0 + 1;
-      const float sk0_0 = smem_scales[c0 * 4 + 0];
-      const float sk1_0 = smem_scales[c0 * 4 + 1];
-      const float sk0_1 = smem_scales[c1 * 4 + 0];
-      const float sk1_1 = smem_scales[c1 * 4 + 1];
-      const bool v0 = smem_valid[c0] != 0;
-      const bool v1 = smem_valid[c1] != 0;
+      const float sk0_0 = cur_scales[c0 * 4 + 0];
+      const float sk1_0 = cur_scales[c0 * 4 + 1];
+      const float sk0_1 = cur_scales[c1 * 4 + 0];
+      const float sk1_1 = cur_scales[c1 * 4 + 1];
+      const bool v0 = cur_valid[c0] != 0;
+      const bool v1 = cur_valid[c1] != 0;
       smem_s[(group_id + 0) * S_PITCH + c0] = v0 ? ((s0[0] * sk0_0 + s1[0] * sk1_0) * sm_scale_log2) : -CUDART_INF_F;
       smem_s[(group_id + 0) * S_PITCH + c1] = v1 ? ((s0[1] * sk0_1 + s1[1] * sk1_1) * sm_scale_log2) : -CUDART_INF_F;
       smem_s[(group_id + 8) * S_PITCH + c0] = v0 ? ((s0[2] * sk0_0 + s1[2] * sk1_0) * sm_scale_log2) : -CUDART_INF_F;
@@ -464,8 +455,8 @@ __global__ void __launch_bounds__(128) sparse_mqa_splitk_kernel(
       }
       const int c0 = n0 + tid_in_grp * 2;
       const int c1 = c0 + 1;
-      const bool v0 = smem_valid[c0] != 0;
-      const bool v1 = smem_valid[c1] != 0;
+      const bool v0 = cur_valid[c0] != 0;
+      const bool v1 = cur_valid[c1] != 0;
       smem_s[(group_id + 0) * S_PITCH + c0] = v0 ? (s[0] * sm_scale_log2) : -CUDART_INF_F;
       smem_s[(group_id + 0) * S_PITCH + c1] = v1 ? (s[1] * sm_scale_log2) : -CUDART_INF_F;
       smem_s[(group_id + 8) * S_PITCH + c0] = v0 ? (s[2] * sm_scale_log2) : -CUDART_INF_F;
@@ -509,7 +500,7 @@ __global__ void __launch_bounds__(128) sparse_mqa_splitk_kernel(
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const int col = c_sub * 4 + j;
-        const bool ok = smem_valid[col] != 0 && isfinite(logits[j]);
+        const bool ok = cur_valid[col] != 0 && isfinite(logits[j]);
         p[j] = ok ? exp2f(logits[j] - safe_max) : 0.0f;
         local_sum += p[j];
       }
@@ -524,8 +515,8 @@ __global__ void __launch_bounds__(128) sparse_mqa_splitk_kernel(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           const int col = c_sub * 4 + j;
-          const float sv0 = smem_scales[col * 4 + 2];
-          const float sv1 = smem_scales[col * 4 + 3];
+          const float sv0 = cur_scales[col * 4 + 2];
+          const float sv1 = cur_scales[col * 4 + 3];
           smem_p0[r * P_PITCH + col] = __float2bfloat16_rn(p[j] * sv0);
           smem_p1[r * P_PITCH + col] = __float2bfloat16_rn(p[j] * sv1);
         }
@@ -678,7 +669,7 @@ __global__ void sparse_mqa_merge_kernel(
 size_t splitk_smem_bytes(bool is_fp8) {
   size_t base = HQ * Q_PITCH * sizeof(__nv_bfloat16);
   size_t sp_size = std::max(HQ * S_PITCH * sizeof(float), HQ * P_PITCH * 2 * sizeof(__nv_bfloat16));
-  base += sp_size + (BN * 4 + HQ) * sizeof(float) + BN;
+  base += sp_size + (STAGES * BN * 4 + HQ) * sizeof(float) + STAGES * BN;
   base = (base + 7) & ~size_t(7);
   base += static_cast<size_t>(STAGES * BN * (is_fp8 ? 1 : 2)) * sizeof(void*);
   base = (base + 15) & ~size_t(15);

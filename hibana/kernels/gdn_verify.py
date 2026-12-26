@@ -17,7 +17,7 @@ _SRC = Path(__file__).resolve().parent / "csrc" / "gdn_verify.cu"
 
 @functools.cache
 def module():
-    from torch.utils.cpp_extension import load
+    from hibana.kernels.jit import load
     from hibana.hardware.gb10 import build_tag
     tag = build_tag()
     revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:12]

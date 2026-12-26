@@ -13,7 +13,7 @@ from hibana import kernels
 from hibana.engine.config import current
 from hibana.engine.context import ForwardContext
 from hibana.engine.contracts import ForwardResult
-from hibana.kernels import w3, w3_moe
+from hibana.kernels import nf12, w3, w3_moe
 from hibana.kernels.dsa_indexer import INDEX_TOPK
 from hibana.kernels.mxfp8 import Mxfp8Linear, sm121_enabled, quantize_mxfp8
 from hibana.model.gdn_plan import prepare_gdn_prefill
@@ -71,6 +71,7 @@ class NemoChonkDecoderBlock(nn.Module):
     def __init__(self, block_idx: int, layer_type: str, ffn_type: str, target: Target, attn_layer_id: int | None):
         super().__init__()
         self.block_idx, self.layer_type, self.ffn_type = block_idx, layer_type, ffn_type
+        self.exact = exact_arithmetic(current())
         h, eps = target.hidden_size, target.rms_norm_eps
 
         self.attention_connection = WideResidualConnection(NUM_RESIDUAL_STREAMS, WIDE_RESIDUAL_MAX_FORGET)
@@ -113,13 +114,15 @@ class NemoChonkDecoderBlock(nn.Module):
             else:
                 raise ValueError(f"unsupported ffn_type {ffn_type!r}")
 
-    def _mixer_can_quantize(self, t: int) -> bool:
-        if t <= 16 or self.mixer.uses_w3(t):
+    def _mixer_can_quantize(self, t: int) -> bool | str:
+        if self.mixer.uses_w3(t) and self.attention_norm.is_cuda:
+            return "w3"
+        if (self.exact and t <= 64) or t <= 16 or self.mixer.uses_w3(t):
             return False
         return self.mixer.can_prequantize_input()
 
     def _ffn_can_quantize(self, t: int) -> bool:
-        if t <= 16:
+        if (self.exact and t <= 64) or t <= 16:
             return False
         ffn = self.dense_ffn or (self.shortcut_moe.shared_experts if self.shortcut_moe is not None else None)
         if ffn is None or ffn.uses_w3(t):
@@ -220,6 +223,7 @@ class NemoChonk(nn.Module):
         self.lm_head_format = current().nemochonk_lm_head
         self.lm_head: Mxfp8Linear | None = None
         self.lm_head_w3: w3.W3Weight | None = None
+        self.output_nf12: nf12.Nf12 | None = None
         self.w3_identity: str | None = None
         self.arithmetic_identity = arithmetic_identity(current(), target.experts_per_token)
         self.output_weight = nn.Parameter(torch.empty((self.vocab_size, self.hidden_size), dtype=torch.bfloat16), requires_grad=False) if self.lm_head_format == "bf16" else None
@@ -327,6 +331,14 @@ class NemoChonk(nn.Module):
         if self.output_weight is None:
             raise RuntimeError("NemoChonk output head has not been loaded")
         x = normed.to(self.output_weight.dtype) if normed.dtype != self.output_weight.dtype else normed
+        if self.output_nf12 is not None and 1 <= t <= nf12.MAX_ROWS and x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous():
+            if out is not None and out.dtype == torch.float32 and out.is_contiguous():
+                return nf12.nf12_linear(x, self.output_nf12, out_fp32=True, out=out)
+            y = nf12.nf12_linear(x, self.output_nf12, out_fp32=True)
+            if out is not None:
+                out.copy_(y)
+                return out
+            return y
         w_t = self.output_weight.t()
         if t <= self.LOGITS_CHUNK_ROWS:
             if out is not None and out.dtype == torch.float32:
@@ -397,6 +409,7 @@ class NemoChonk(nn.Module):
 
         if include_lm_head and (w := _take("output", self.vocab_size, self.hidden_size)) is not None:
             self.lm_head_w3 = w
+            self.output_nf12 = None
 
         if dev.type == "cuda":
             torch.cuda.synchronize()
@@ -680,7 +693,8 @@ def load_nemochonk(snap: Path | str, target: Target = NEMOCHONK, device: torch.d
         raise ValueError(f"unpaired quantized weights in {snap}: {sorted(pending)[:8]}")
 
     trunk = "bf16" if (use_w3 and cfg.nemochonk_trunk == "nf12") else cfg.nemochonk_trunk
-    moe_trunk = "bf16" if (trunk == "nf12" and exact_arithmetic(cfg)) else trunk
+    if trunk == "nf12" and model.output_weight is not None and model.output_weight.is_cuda and model.hidden_size % nf12.CHUNK == 0:
+        model.output_nf12 = nf12.copy(model.output_weight.data)
     for block in model.layers:
         if isinstance(block.mixer, NemoChonkGdp):
             block.mixer.pack_fused_projections(trunk=trunk)
@@ -688,7 +702,7 @@ def load_nemochonk(snap: Path | str, target: Target = NEMOCHONK, device: torch.d
             block.mixer.pack_fused_projections()
         if block.shortcut_moe is not None:
             block.shortcut_moe.swizzle_scales_inplace()
-            block.shortcut_moe.pack_fused_projections(trunk=moe_trunk)
+            block.shortcut_moe.pack_fused_projections(trunk=trunk)
 
     if use_w3:
         model.attach_calibrated(w3_calibrated, log=kwargs.get("log", print), include_lm_head=cfg.nemochonk_lm_head == "w3")

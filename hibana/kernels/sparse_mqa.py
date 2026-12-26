@@ -42,11 +42,27 @@ def _module():
     return load_cuda_extension("hibana_sparse_mqa", _SRC)
 
 
-def verify_splits(rows: int, sms: int = 48) -> int:
-    """Choose Split-K factor for `rows` queries on GB10 (48 SMs)."""
-    if rows <= 0 or rows >= sms:
+def verify_splits(rows: int, sms: int = 48, *, occupancy: int = 2) -> int:
+    """Choose Split-K factor for `rows` queries on GB10 (48 SMs; 2 blocks/SM for FP8, 1 for BF16)."""
+    if rows <= 0:
         return 1
-    return min(range(1, sms + 1), key=lambda s: (-(-rows * s // sms) / s, s))
+    slots = max(1, sms * occupancy)
+    if rows >= slots and rows % sms == 0:
+        return 1
+    if occupancy <= 1:
+        if rows >= sms:
+            return 1
+        return min(range(1, sms + 1), key=lambda s: (-(-rows * s // sms) / s, s))
+    max_s = min(16, max(1, (2 * slots) // rows)) if rows >= 16 else min(24, max(1, slots // rows))
+    if max_s <= 1:
+        return 1
+
+    def _cost(s: int) -> tuple[float, int]:
+        c_max = -(-rows * s // sms)
+        sm_time = (c_max // 2) * 1.85 + (c_max % 2)
+        return (sm_time / s + 0.008 * (s - 1) * (rows / sms), s)
+
+    return min(range(1, max_s + 1), key=_cost)
 
 
 def alloc_splitk_workspace(
@@ -182,7 +198,7 @@ def _run_splitk(
 
     if splits is None:
         sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-        splits = verify_splits(rows, sms)
+        splits = verify_splits(rows, sms, occupancy=2 if fp8_cache is not None else 1)
 
     if workspace is not None:
         mid_out, mid_lse = workspace

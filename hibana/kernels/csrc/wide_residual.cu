@@ -72,9 +72,10 @@ struct ReadTarget {
   __nv_bfloat16* out = nullptr;
   uint8_t* q = nullptr;
   uint8_t* s = nullptr;
+  float* s_f32 = nullptr;
   float eps = 1e-5f;
   int64_t stride_out = 0;
-  bool store = false, quant = false, logit_f32 = false;
+  bool store = false, quant = false, quant_w3 = false, logit_f32 = false;
 };
 
 struct Params {
@@ -95,7 +96,7 @@ __device__ __forceinline__ float load_logit(const void* ptr, int idx, bool is_f3
 
 __device__ __forceinline__ void zero_pad_read_scales(
     const ReadTarget& rt, int64_t row, int col, int D) {
-  if (rt.quant && (threadIdx.x & 3) == 0 && col < D) {
+  if (rt.quant && !rt.quant_w3 && (threadIdx.x & 3) == 0 && col < D) {
     rt.s[swizzle_sf_offset(row, col >> 5, D >> 5)] = 0;
   }
 }
@@ -116,7 +117,23 @@ __device__ __forceinline__ void rms_norm_quant_vec8(
     local_max = fmaxf(local_max, fabsf(yf));
   }
   if (rt.store) *reinterpret_cast<uint4*>(rt.out + row * rt.stride_out + col) = ov;
-  if (rt.quant) {
+  if (rt.quant_w3) {
+    const float sc = fmaxf(quad_max(local_max) * (1.0f / 448.0f), 1e-12f);
+    const float inv_scale = 1.0f / sc;
+    uint2 qv;
+    uint8_t* qb = reinterpret_cast<uint8_t*>(&qv);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const __nv_fp8x2_storage_t two = __nv_cvt_float2_to_fp8x2(
+          make_float2(vals[2 * i] * inv_scale, vals[2 * i + 1] * inv_scale), __NV_SATFINITE, __NV_E4M3);
+      qb[2 * i] = two & 0xFF;
+      qb[2 * i + 1] = two >> 8;
+    }
+    *reinterpret_cast<uint2*>(rt.q + row * D + col) = qv;
+    if ((threadIdx.x & 3) == 0) {
+      rt.s_f32[static_cast<size_t>(row) * (D >> 5) + (col >> 5)] = sc;
+    }
+  } else if (rt.quant) {
     const uint8_t e8m0 = e8m0_from_amax(quad_max(local_max));
     const float inv_scale = e8m0 == 0 ? 0.0f : __int_as_float((254 - static_cast<int>(e8m0)) << 23);
     uint2 qv;
@@ -415,7 +432,14 @@ inline void setup_read_target(
   if (rt.quant) {
     TORCH_CHECK(s.has_value() && q->dtype() == torch::kFloat8_e4m3fn && q->is_contiguous());
     rt.q = reinterpret_cast<uint8_t*>(q->data_ptr());
-    rt.s = s->data_ptr<uint8_t>();
+    if (s->dtype() == torch::kFloat) {
+      TORCH_CHECK(s->is_contiguous() && s->size(0) == T && s->size(1) == D / 32);
+      rt.quant_w3 = true;
+      rt.s_f32 = s->data_ptr<float>();
+    } else {
+      TORCH_CHECK(s->dtype() == torch::kUInt8 && s->is_contiguous());
+      rt.s = s->data_ptr<uint8_t>();
+    }
   }
 }
 
@@ -432,7 +456,6 @@ void wide_residual_fused(
   if (T == 0) return;
   const int D = static_cast<int>(weight1.size(0)), S = static_cast<int>(streams.size(1) / D);
   TORCH_CHECK(streams.dtype() == torch::kBFloat16 && streams.stride(1) == 1 && streams.size(1) == S * D && D % 32 == 0);
-  TORCH_CHECK(!(swizzle_scales && (q1.has_value() || q2.has_value())) || (D / 32) % 4 == 0);
 
   Params p{};
   p.streams = reinterpret_cast<const __nv_bfloat16*>(streams.data_ptr());
@@ -465,7 +488,9 @@ void wide_residual_fused(
     setup_read_target(p.r2, *read_logit2, *weight2, eps2, out2, q2, s2, T, D, S);
   }
 
-  const int64_t grid_x = (swizzle_scales && (p.r1.quant || p.r2.quant)) ? ((T + 127) / 128) * 128 : T;
+  const bool need_swizzle_pad = swizzle_scales && ((p.r1.quant && !p.r1.quant_w3) || (p.r2.quant && !p.r2.quant_w3));
+  TORCH_CHECK(!need_swizzle_pad || (D / 32) % 4 == 0);
+  const int64_t grid_x = need_swizzle_pad ? ((T + 127) / 128) * 128 : T;
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
   if (D == 3072 && S == 3) {
     if (p.has_write) {

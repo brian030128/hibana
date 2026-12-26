@@ -18,7 +18,8 @@ from functools import lru_cache
 from pathlib import Path
 
 import torch.distributed as dist
-from torch.utils.cpp_extension import load
+
+from hibana.kernels.jit import load
 
 from hibana.hardware.gb10 import build_tag
 

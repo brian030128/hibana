@@ -8,6 +8,9 @@ One NVIDIA GB10 (SM 12.1, a DGX Spark; two for [tensor parallel](tensor-parallel
 Hibana's CUDA extensions while the weights load) and
 [uv](https://docs.astral.sh/uv/). `--detach` also needs a user systemd session (`loginctl enable-linger` keeps it after
 logout).
+Hibana's kernels build into torch's extension cache (`$HOME/.cache/torch_extensions`, or `TORCH_EXTENSIONS_DIR`); a
+first build killed partway leaves its lock behind, and the next start removes it once no process holds it open
+(`kernels/jit.py`).
 
 Seven targets, one per process, chosen by name: `27b` (`RadixArk/Qwen3.8-27B-NVFP4` at `319f741`, with the DFlash2
 drafter `incoai/Qwen3.8-27B-DFlash2` at `dedf8df`), `flashnext` (`RadixArk/Qwen3.8-Flash-Next-NVFP4` at
@@ -91,8 +94,8 @@ else used the GPU keeps that noise). The server reads the resolved settings once
 
 | Setting | Launcher default | Override |
 |---|---|---|
-| Target | the one named on `serve` (`27b`, `flashnext`, `nemotron`, `inkling`, `qwen4`, `nemochonk` or `muse`) | `HIBANA_TARGET`; Flash-Next reads its model from `HIBANA_FLASHNEXT_CACHE` and takes `HIBANA_FLASHNEXT_TRUNK=fp8\|bf16` (Qwen4 too); Inkling takes `HIBANA_INKLING_TRUNK=bf16\|nf12\|fp8\|w3` (nf12: the BF16 trunk, decode reading its lossless 12-bit copies, the same outputs; w3: the 3-bit checkpoint's attention copies in decode, with `HIBANA_W3_DECODE=1`; [Inkling](inkling.md#3-bit-checkpoint)); NemoChonk takes `HIBANA_NEMOCHONK_TRUNK=nf12\|fp8\|bf16` (`nf12` in `exact`, `fp8` with calibrated `HIBANA_W3_DECODE=1` W3-GPTQ mixers + MoE experts in `fast` and `throughput`; `bf16` option) and `HIBANA_NEMOCHONK_LM_HEAD=bf16\|fp8\|w3` (`bf16` in `exact`, `w3` 3-bit decode + MXFP8 prefill in `fast` and `throughput`, `fp8` MXFP8 option; [NemoChonk](nemochonk.md)) |
-| Serving profile | `fast` | `hibana serve --exact\|--fast\|--throughput` or `HIBANA_PROFILE` ([below](#serving-profiles)) |
+| Target | the one named on `serve` (`27b`, `flashnext`, `nemotron`, `inkling`, `qwen4`, `nemochonk`, `glm54` or `muse`) | `HIBANA_TARGET`; Flash-Next reads its model from `HIBANA_FLASHNEXT_CACHE` and takes `HIBANA_FLASHNEXT_TRUNK=fp8\|bf16` (Qwen4 too); Inkling takes `HIBANA_INKLING_TRUNK=bf16\|nf12\|fp8\|w3` (nf12: the BF16 trunk, decode reading its lossless 12-bit copies, the same outputs; w3: the 3-bit checkpoint's attention copies in decode, with `HIBANA_W3_DECODE=1`; [Inkling](inkling.md#3-bit-checkpoint)); NemoChonk takes `HIBANA_NEMOCHONK_TRUNK=nf12\|fp8\|bf16` (`nf12` in `exact`, `fp8` with calibrated `HIBANA_W3_DECODE=1` W3-GPTQ mixers + MoE experts in `fast` and `throughput`; `bf16` option) and `HIBANA_NEMOCHONK_LM_HEAD=bf16\|fp8\|w3` (`bf16` in `exact`, `w3` 3-bit decode + MXFP8 prefill in `fast` and `throughput`, `fp8` MXFP8 option; [NemoChonk](nemochonk.md)) |
+| Serving profile | `exact` for GLM-5.4, `fast` for other models | `hibana serve --exact\|--fast\|--throughput` or `HIBANA_PROFILE` ([below](#serving-profiles)) |
 | Proposer / draft proposals | 27B: DFlash2, 15 (16 verify rows); Flash-Next: MTP, 4 (`fast`: up to 8, adaptive, below), or with `HIBANA_PROPOSER=dflash2` (one Spark) DFlash2, 9 (`exact`: 7, `throughput`: 4); Inkling: DFlash2, 7 (`HIBANA_PROPOSER=dspark`: its bundled DSpark, 7, of which 3 are verified); Muse Glimmer: DFlash2, 15; NemoChonk: MTP, 3 in `exact` (`fast`/`throughput`: up to 6, adaptive, 2-bit draft head `HIBANA_DRAFT_HEAD=w2` with top-16 rescore) | `HIBANA_PROPOSER`, `HIBANA_SPEC` (0 = plain decode; with adaptive depth, the cap) |
 | Draft precision | 27B: FP8; Flash-Next: BF16 (MTP), FP8 (DFlash2) | `HIBANA_DRAFT_PRECISION=bf16` for the 27B publisher's precision |
 | Draft checkpoint | the publisher's pinned draft | `hibana serve --draft DIR` or `HIBANA_DRAFT=/dir`: a DFlash2 checkpoint of the same architecture, trained on the served target's features |
@@ -100,9 +103,9 @@ else used the GPU keeps that noise). The server reads the resolved settings once
 | Accepted state | reconstruction; Inkling, Muse Glimmer: snapshots (no recurrent state) | `HIBANA_VERIFY_STATE` |
 | Context per request (prompt plus output) | 262,144 | `HIBANA_MAX_CONTEXT` / `hibana serve --context-length`. The pool guarantees one request at that length (8 GiB of FP8 KV at 262K; 4.5 GiB as NVFP4) or four at 32K, whichever is more; concurrent requests share the rest and a request that does not fit waits |
 | Adaptive verification (DFlash2) | the 27B's `throughput`: on; `exact`, `fast`: off; Muse Glimmer: off, available; Flash-Next: none | `HIBANA_SPEC_POLICY=budget\|fixed`: the drafts' calibrated scores and the measured verify costs decide what each round verifies, up to `HIBANA_SPEC` ([below](#adaptive-verification-dflash2)); a `HIBANA_SPEC_DEPTHS` table caps each bucket's drafting and verification (no 0 under it); not with `HIBANA_SPEC_STEP_COST` |
-| Verify depth per batch size | the proposer's depth at every batch; Flash-Next `fast`: `2:7,4:6` on one Spark, `2:4,4:4` on two or four, `throughput`: `16:3,32:3,64:3,128:3` (3-bit experts on one Spark), else `16:3`; Flash-Next DFlash2 `fast`: `2:7,4:7`, `throughput`: MTP's; Qwen4 DFlash2 `fast`: `2:7,4:7,8:4`; NemoChonk `fast`: `2:5,4:4`, `throughput`: `2:5,4:4,8:3,16:3`; Muse Glimmer `throughput`: `8:7,16:7` | `HIBANA_SPEC_DEPTHS=BUCKET:DEPTH,...` (0 = plain decode; a profile's buckets stay within `HIBANA_SPEC` and `HIBANA_MAX_BATCH`, a limit between buckets verifying what the bucket it pads to does). The 3-bit copies serve calls of at most 128 rows on the 27B and 64 on Flash-Next, so wider verifications run the original weights |
-| Adaptive draft depth (MTP and DFlash2) | Flash-Next `fast` with MTP: on, 0.14 (0.2 on two or four Sparks); NemoChonk `fast` and `throughput`: on, 0.10 (up to batch 8 via `HIBANA_SPEC_ADAPTIVE_BATCH=8`); DFlash2: off | `HIBANA_SPEC_STEP_COST` (0 = the fixed depth): each request drafts as deep as its own recent acceptance pays for, up to the batch bucket's depth ([MTP](flashnext.md#the-mtp-draft), [DFlash2](flashnext.md#the-dflash2-draft)); `HIBANA_SPEC_ADAPTIVE_BATCH` overrides the max adaptive batch size (default 4) |
-| Port / service (with `--detach`) | 27B 30001 / `hibana-qwen38`, Flash-Next 30004 / `hibana-flashnext`, Nemotron 30005 / `hibana-nemotron`, Inkling 30007 / `hibana-inkling`, Qwen4 30008 / `hibana-qwen4`, NemoChonk 30009 / `hibana-nemochonk`, Muse Glimmer 30010 / `hibana-muse` | `hibana serve --port`, `HIBANA_PORT` / `HIBANA_SERVICE` |
+| Verify depth per batch size | the proposer's depth at every batch; Flash-Next `fast`: `2:7,4:6` on one Spark, `2:4,4:4` on two or four, `throughput`: `16:3,32:3,64:3,128:3` (3-bit experts on one Spark), else `16:3`; Flash-Next DFlash2 `fast`: `2:7,4:7`, `throughput`: MTP's; Qwen4 DFlash2 `fast`: `2:7,4:7,8:4`; NemoChonk `fast`: `2:5,4:4`, `throughput`: `2:5,4:4,8:4,16:3`; Muse Glimmer `throughput`: `8:7,16:7` | `HIBANA_SPEC_DEPTHS=BUCKET:DEPTH,...` (0 = plain decode; a profile's buckets stay within `HIBANA_SPEC` and `HIBANA_MAX_BATCH`, a limit between buckets verifying what the bucket it pads to does). The 3-bit copies serve calls of at most 128 rows on the 27B and 64 on Flash-Next, so wider verifications run the original weights |
+| Adaptive draft depth (MTP and DFlash2) | Flash-Next `fast` with MTP: on, 0.14 (0.2 on two or four Sparks); NemoChonk `fast` and `throughput`: on, 0.10 (up to batch 8 in `fast`, batch 16 in `throughput` via `HIBANA_SPEC_ADAPTIVE_BATCH`); DFlash2: off | `HIBANA_SPEC_STEP_COST` (0 = the fixed depth): each request drafts as deep as its own recent acceptance pays for, up to the batch bucket's depth ([MTP](flashnext.md#the-mtp-draft), [DFlash2](flashnext.md#the-dflash2-draft)); `HIBANA_SPEC_ADAPTIVE_BATCH` overrides the max adaptive batch size (default 4) |
+| Port / service (with `--detach`) | 27B 30001 / `hibana-qwen38`, Flash-Next 30004 / `hibana-flashnext`, Nemotron 30005 / `hibana-nemotron`, Inkling 30007 / `hibana-inkling`, Qwen4 30008 / `hibana-qwen4`, NemoChonk 30009 / `hibana-nemochonk`, GLM-5.4 30010 / `hibana-glm54`, Muse Glimmer 30012 / `hibana-muse` | `hibana serve --port`, `HIBANA_PORT` / `HIBANA_SERVICE` |
 | Request traces | off | `hibana serve --traces` (in `$HIBANA_RESULTS/traces`) or `HIBANA_TRACES=/dir` (cap `HIBANA_TRACES_MAX_MIB`, 32768) |
 | Calibrated 3-bit checkpoint | `$HIBANA_RESULTS/w3-checkpoints/<target>-current`, kept on the pinned published revision at every serve (`hibana fetch <target> --w3-only` pre-fetches it; [how](w3-calibration.md#where-the-served-copies-come-from)) | `HIBANA_W3_CHECKPOINT=/dir`. Without one the 27B rounds to nearest, and the preflight and `/get_server_info` (`w3_warning`) say so ([calibration](w3-calibration.md)); Flash-Next's, Nemotron's, Inkling's and NemoChonk's `fast` and `throughput` refuse to start (fetch the copies with `hibana fetch <target> --w3-only`, serve `--exact`, or set `HIBANA_W3_DECODE=0` on Flash-Next for the FP8 trunk with NVFP4 experts, about 24% slower, `HIBANA_W3_DECODE=0 HIBANA_INKLING_TRUNK=fp8` on Inkling, about 28% slower, or `HIBANA_W3_DECODE=0` on NemoChonk for the FP8 trunk with MXFP4 experts). NemoChonk's first-run portable import needs ~36 GB of temporary free disk beside the download (cleaned up once packed) |
 | Flash-Next routed experts | the W3 checkpoint's 3-bit experts when it carries them (`fast`, `throughput`) | `HIBANA_FLASHNEXT_EXPERTS=nvfp4` keeps the checkpoint's NVFP4 experts |
@@ -137,6 +140,7 @@ Further settings, for tuning, diagnostics and the tools (defaults from `engine/c
 | `HIBANA_MODEL_ALIAS` | unset | The served model name, as vLLM's `--served-model-name`: `GET /v1/models` lists it as the one entry's `id` (`root` keeps the checkpoint id), and responses report it as `model` |
 | `HIBANA_REASONING_EFFORT` | unset | The effort for chat and Messages requests that set neither thinking nor an effort ([API](api.md#chat-controls)): `none` turns thinking off, `minimal` to `max` turn it on at that level; unset, thinking is on at the template's default |
 | `HIBANA_MAX_QUEUED` | `0` | Requests queued before HTTP 429; it only raises the profile's limit (16, at least two batches), `0` keeps it |
+| `HIBANA_REFUSAL_GUARD` | on (`1`) | Set `0` to disable the server-side repeated tool-refusal guard ([API](api.md#refused-tool-calls)) |
 
 ### Adaptive verification (DFlash2)
 
@@ -225,12 +229,31 @@ A profile sets the default of every speed/fidelity knob (`profile_defaults` in
 [hibana/launch/settings.py](../hibana/launch/settings.py)); a knob set on the command line, in the environment or in
 the config file wins. `/get_server_info` reports the profile under `config`.
 
+**GLM-5.4 supports only `exact`.** Use `hibana serve glm54 --tp 4`. If a shared configuration sets
+`HIBANA_PROFILE=fast` or `throughput`, pass `--exact` to override it. DFlash2 adjusts the number of rows
+verified per step. Relaxed acceptance is rejected both at launch and per request. Keep
+`HIBANA_ACCEPT_DEFAULT=off` and `HIBANA_ACCEPT_SOFT=0`. The [four-Spark ring](tensor-parallel.md#glm-54)
+uses `GLM54_RDMA=fast` and two-stripe BF16 prefill reductions (`GLM54_PREFILL_BF16=2`). These reductions
+can round differently from ordered FP32 accumulation.
+
+The ordered router stores the checkpoint's BF16 weights once (`GLM54_ROUTER_STORAGE=packed`).
+Prefill expands each layer to FP32 as needed. This saves 450 MiB per Spark across 75 routed layers.
+
+To leave room for repeated long prompts, rank 3 holds rank 0's layer 3 expert slice and sends the
+result back before reduction (`GLM54_PAIRED_EXPERT_LAYERS=r3`). Ranks 1 and 2 keep their own slices.
+Ranks 2 and 3 split the DFlash2 projections (`GLM54_DRAFT_TP=2`). Rank 3 releases 1,440 MiB of
+redundant draft weights (`GLM54_DRAFT_COMPACT=1`). The launcher keeps the full weights when a draft
+path needs them. Prefill processes up to 4,096 rows at a time (`GLM54_PREFILL_GROUP=4096`), leaving
+room for the cached verification graphs without shortening the 17,408-token context.
+
+The following table covers the other models.
+
 | Knob | exact | fast (default) | throughput |
 |---|---|---|---|
 | Relaxed acceptance, greedy requests (`HIBANA_ACCEPT_DEFAULT`) | off | top-3 within 2.0 logits; Flash-Next DFlash2 top-2 within 1.0; Qwen4 DFlash2 top-2 within 0.5, its MTP off; Inkling and NemoChonk top-2 within 0.5 | as fast; Qwen4 off |
 | Relaxed acceptance, sampled requests (`HIBANA_ACCEPT_SOFT`, `accept_soft` in the [API](api.md)) | 0 (exact) | Flash-Next and Nemotron s = 0.5; Inkling and NemoChonk 0.25; the 27B 0 (exact) | as fast |
 | Gate on sampled relaxed acceptance (`HIBANA_ACCEPT_SOFT_GATE`, K:M: e^s only for drafts in the target's top K within M nats of its top token) | off | Inkling and NemoChonk 3:2.0; else off (every draft) | as fast |
-| Sampled MTP drafts (`HIBANA_MTP_SAMPLE`, [below](#sampled-mtp-drafts)) | off | on where MTP drafts | as fast |
+| Sampled MTP drafts (`HIBANA_MTP_SAMPLE`, [below](#sampled-mtp-drafts)) | NemoChonk on; else off | on where MTP drafts | as fast |
 | Calibrated 3-bit decode copies (`HIBANA_W3_DECODE`; on Flash-Next and Nemotron also the routed experts; Inkling's routed experts, [3-bit checkpoint](inkling.md#3-bit-checkpoint); NemoChonk's calibrated mixers, routed experts and LM head) | off | on | on |
 | Device-resident acceptance (`HIBANA_DEVICE_ACCEPT`) | off | Flash-Next, Nemotron and NemoChonk | as fast |
 | NVFP4 KV cache (`HIBANA_KV_FORMAT`, [below](#nvfp4-kv)) | FP8 | one Spark: NVFP4 (the 27B and Flash-Next; Nemotron and NemoChonk serve FP8 only); tensor-parallel FP8 (Qwen4 NVFP4 everywhere) | as fast |

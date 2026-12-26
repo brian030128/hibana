@@ -8,7 +8,7 @@ import torch.nn.functional as F
 
 from hibana.engine.config import current
 from hibana.engine.context import ForwardContext
-from hibana.kernels import w3, w3_moe
+from hibana.kernels import nf12, w3, w3_moe
 from hibana.kernels.mxfp4_moe import BUDGET_MAX_ROWS, mxfp4_moe, sigmoid_score_route, sigmoid_score_route_budget
 from hibana.kernels.mxfp4_moe import swizzle_scales_inplace as _swizzle_inplace
 from hibana.kernels.mxfp8 import (
@@ -122,6 +122,12 @@ class NemoChonkShortcutMoe(nn.Module):
         self.routed_expert_up_proj = nn.Parameter(torch.empty((hidden_size, latent_size), dtype=torch.bfloat16), requires_grad=False)
         self.routed_down_fp8: Mxfp8Linear | None = None
         self.routed_up_fp8: Mxfp8Linear | None = None
+        self.gate_nf12: nf12.Nf12 | None = None
+        self.routed_down_nf12: nf12.Nf12 | None = None
+        self.routed_up_nf12: nf12.Nf12 | None = None
+        self._gate_nf12_splits: int = 1
+        self._down_nf12_splits: int = 1
+        self._up_nf12_splits: int = 1
         self.routed_down_w3: w3.W3Weight | None = None
         self.routed_up_w3: w3.W3Weight | None = None
         self.experts_w3: w3_moe.W3Experts | None = None
@@ -152,14 +158,28 @@ class NemoChonkShortcutMoe(nn.Module):
         return True
 
     def pack_fused_projections(self, trunk: str = "bf16") -> None:
-        """Pack the routed down/up projections as MXFP8 for the `fp8` trunk; any other trunk keeps them BF16."""
+        """Pack the routed router/down/up projections according to `trunk` (`fp8`, lossless `nf12`, or `bf16`)."""
         down, up = self.routed_expert_down_proj, self.routed_expert_up_proj
         if trunk == "fp8":
             if self.routed_down_fp8 is None and down is not None and up is not None and down.is_cuda and up.is_cuda and self.hidden_size % 32 == 0 and self.latent_size % 32 == 0:
                 self.routed_down_fp8 = Mxfp8Linear(*quantize_mxfp8(down.data, swizzled=False))
                 self.routed_up_fp8 = Mxfp8Linear(*quantize_mxfp8(up.data, swizzled=False))
+                self.gate_nf12 = self.routed_down_nf12 = self.routed_up_nf12 = None
                 self.register_parameter("routed_expert_down_proj", None)
                 self.register_parameter("routed_expert_up_proj", None)
+        elif trunk == "nf12":
+            if self.gate_nf12 is None and self.gate_weight.is_cuda and self.hidden_size % nf12.CHUNK == 0:
+                self.gate_nf12 = nf12.copy(self.gate_weight.data)
+                if self.gate_nf12 is not None:
+                    self._gate_nf12_splits = nf12.qkv_splits(self.num_experts, self.hidden_size, self.gate_weight.device)
+            if self.routed_down_nf12 is None and down is not None and down.is_cuda and self.hidden_size % nf12.CHUNK == 0:
+                self.routed_down_nf12 = nf12.copy(down.data)
+                if self.routed_down_nf12 is not None:
+                    self._down_nf12_splits = nf12.qkv_splits(self.latent_size, self.hidden_size, down.device)
+            if self.routed_up_nf12 is None and up is not None and up.is_cuda and self.latent_size % nf12.CHUNK == 0:
+                self.routed_up_nf12 = nf12.copy(up.data)
+                if self.routed_up_nf12 is not None:
+                    self._up_nf12_splits = nf12.qkv_splits(self.hidden_size, self.latent_size, up.device)
 
     def _cap(self, rows: int, steps: int) -> int:
         return min(self.budget, max(self.MIN_CAP, self.per_request * (rows // steps))) if self.per_request else self.budget
@@ -174,7 +194,7 @@ class NemoChonkShortcutMoe(nn.Module):
 
     def can_prequantize_routed(self, t: int) -> bool:
         """True when `routed_down_fp8` already quantizes inputs (`33 <= t <= 64`) and can consume linear scales from `wide_write_read_norm`."""
-        if not (33 <= t <= 64) or self.routed_down_fp8 is None or not self.routed_down_fp8.weight.is_cuda:
+        if self.exact or not (33 <= t <= 64) or self.routed_down_fp8 is None or not self.routed_down_fp8.weight.is_cuda:
             return False
         if self.routed_down_w3 is not None and t <= w3.NARROW_ROWS and w3.enabled():
             return False
@@ -183,6 +203,7 @@ class NemoChonkShortcutMoe(nn.Module):
     def _linear_proj(
         self, x: torch.Tensor, fp8_lin: Mxfp8Linear | None,
         bf16_w: nn.Parameter | None, w3_w: w3.W3Weight | None = None,
+        nf12_w: nf12.Nf12 | None = None, nf12_splits: int = 1,
         prequantized: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         t = x.shape[0]
@@ -190,6 +211,8 @@ class NemoChonkShortcutMoe(nn.Module):
             return w3.w3_linear(x, w3_w)
         if fp8_lin is not None:
             return fp8_lin(x, prequantized=prequantized)
+        if nf12_w is not None and 1 <= t <= nf12.MAX_ROWS and x.is_cuda and x.dtype == torch.bfloat16:
+            return nf12.nf12_linear(x, nf12_w, splits=nf12_splits)
         return F.linear(x, bf16_w)
 
     def forward_routed(
@@ -198,9 +221,12 @@ class NemoChonkShortcutMoe(nn.Module):
         ctx: ForwardContext | None = None,
         prequantized: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        if moe_in.shape[0] == 0:
+        t = moe_in.shape[0]
+        if t == 0:
             return torch.empty_like(moe_in)
-        if moe_in.is_cuda and self.gate_weight.is_cuda and moe_in.dtype == torch.bfloat16 and self.gate_weight.dtype == torch.bfloat16 and moe_in.ndim == 2:
+        if self.gate_nf12 is not None and 1 <= t <= nf12.MAX_ROWS and moe_in.is_cuda and moe_in.dtype == torch.bfloat16 and moe_in.ndim == 2:
+            router_logits = nf12.nf12_linear(moe_in, self.gate_nf12, splits=self._gate_nf12_splits, out_fp32=True)
+        elif moe_in.is_cuda and self.gate_weight.is_cuda and moe_in.dtype == torch.bfloat16 and self.gate_weight.dtype == torch.bfloat16 and moe_in.ndim == 2:
             router_logits = torch.mm(moe_in, self.gate_weight.t(), out_dtype=torch.float32)
         else:
             router_logits = F.linear(moe_in.float(), self.gate_weight.float())
@@ -229,9 +255,12 @@ class NemoChonkShortcutMoe(nn.Module):
                 router_logits, self.router_biases, topk=self.topk, routed_scale=self.routed_scale, slots=None, steps=1,
             )
 
-        latent = self._linear_proj(moe_in, self.routed_down_fp8, self.routed_expert_down_proj, self.routed_down_w3, prequantized=prequantized)
+        latent = self._linear_proj(
+            moe_in, self.routed_down_fp8, self.routed_expert_down_proj, self.routed_down_w3,
+            nf12_w=self.routed_down_nf12, nf12_splits=self._down_nf12_splits, prequantized=prequantized,
+        )
         if self.experts_w3 is not None:
-            moe_out = w3_moe.w3_moe(self.experts_w3, latent, ids, weights, pairs_bf16=latent.shape[0] > 64)
+            moe_out = w3_moe.w3_moe(self.experts_w3, latent, ids, weights, pairs_bf16=latent.shape[0] > 64, max_experts=max_experts)
         else:
             moe_out = mxfp4_moe(
                 latent, ids, weights, self.w1, self.s1, self.w2, self.s2,
@@ -239,7 +268,10 @@ class NemoChonkShortcutMoe(nn.Module):
                 allow_w4a8=not self.exact,
             )
         moe_normed = rms_norm(moe_out, self.routed_expert_norm, eps=self.eps)
-        return self._linear_proj(moe_normed, self.routed_up_fp8, self.routed_expert_up_proj, self.routed_up_w3)
+        return self._linear_proj(
+            moe_normed, self.routed_up_fp8, self.routed_expert_up_proj, self.routed_up_w3,
+            nf12_w=self.routed_up_nf12, nf12_splits=self._up_nf12_splits,
+        )
 
     def forward_shared(self, ffn_in: torch.Tensor, prequantized: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
         return self.shared_experts(ffn_in, prequantized=prequantized)

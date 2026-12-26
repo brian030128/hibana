@@ -73,7 +73,7 @@ class NemoChonkMtpHead(nn.Module):
         for attr in ("norm_e_weight", "norm_h_weight", "mtp_norm_weight", "attention_norm", "ffn_norm"):
             setattr(self, attr, nn.Parameter(torch.ones((h,), dtype=torch.bfloat16, device=self.device), requires_grad=False))
         self.mtp_linear: Mxfp8Linear | None = None
-        self.wq = self.wk = self.wv = self.wqkv = self.wo = None
+        self.wq = self.wk = self.wv = self.wqkv = self.wkv = self.wo = None
         self.indexer = NemoChonkIndexer(
             layer_id=0, hidden_size=h, n_heads=t.indexer_n_heads, head_dim=t.indexer_head_dim, topk=self.index_topk, eps=INDEXER_NORM_EPS,
         ).to(self.device)
@@ -122,18 +122,20 @@ class NemoChonkMtpHead(nn.Module):
         cfg = current()
         use_w3 = bool(cfg.w3_decode and cfg.w3_checkpoint)
         trunk = "bf16" if (use_w3 and cfg.nemochonk_trunk == "nf12") else cfg.nemochonk_trunk
-        moe_trunk = "bf16" if (trunk == "nf12" and exact_arithmetic(cfg)) else trunk
-        self.moe.pack_fused_projections(trunk=moe_trunk)
+        self.moe.pack_fused_projections(trunk=trunk)
 
     def pack_fused_projections(self) -> Mxfp8Linear | None:
-        """Fuse `[wq; wk; wv]` into `wqkv` and rebind `wq, wk, wv` as zero-copy slice views."""
+        """Fuse `[wq; wk; wv]` into `wqkv` and rebind `wq, wk, wv, wkv` as zero-copy slice views."""
         if self.wq is None or self.wk is None or self.wv is None:
             return None
-        if self.wqkv is not None and all(m.weight.untyped_storage().data_ptr() == self.wqkv.weight.untyped_storage().data_ptr() for m in (self.wq, self.wk, self.wv)):
-            return self.wqkv
         q_d, k_d, v_d = self.wq.out_features, self.wk.out_features, self.wv.out_features
+        if self.wqkv is not None and all(m.weight.untyped_storage().data_ptr() == self.wqkv.weight.untyped_storage().data_ptr() for m in (self.wq, self.wk, self.wv)):
+            if self.wkv is None:
+                self.wkv = self.wqkv.slice(q_d, q_d + k_d + v_d)
+            return self.wqkv
         fused = self.wqkv = Mxfp8Linear.fuse([self.wq, self.wk, self.wv])
         self.wq, self.wk, self.wv = fused.slice(0, q_d), fused.slice(q_d, q_d + k_d), fused.slice(q_d + k_d, q_d + k_d + v_d)
+        self.wkv = fused.slice(q_d, q_d + k_d + v_d)
         return fused
 
     def _assign_mxfp8(self, key: str, lin: Mxfp8Linear) -> None:
@@ -171,6 +173,7 @@ class NemoChonkMtpHead(nn.Module):
                 self.mtp_linear, self.wq, self.wk, self.wv, self.wo,
                 self.indexer.wq_b, self.moe.shared_experts.w1, self.moe.shared_experts.w2,
                 self.moe.routed_down_fp8, self.moe.routed_up_fp8,
+                self.moe.gate_nf12, self.moe.routed_down_nf12, self.moe.routed_up_nf12,
             ) if m is not None
         )
         param_bytes = sum(
@@ -245,7 +248,7 @@ class NemoChonkMtpHead(nn.Module):
             q, k_pool, v_pool, topk_indices=topk_indices,
             kv_indices=side.kv_indices if dense else None, kv_indptr=side.kv_indptr if dense else None,
             row_seq=side.row_seq if dense else None, positions=side.positions if dense else None,
-            sm_scale=self.sm_scale, splits=side.splits if side.splits is not None else verify_splits(t), workspace=side.splitk_workspace,
+            sm_scale=self.sm_scale, splits=side.splits if side.splits is not None else verify_splits(t, occupancy=1), workspace=side.splitk_workspace,
         )
         return self.wo(attn_out.reshape(t, q_dim))
 
@@ -263,11 +266,17 @@ class NemoChonkMtpHead(nn.Module):
         if tokens.shape[0] == 0:
             return
         normed_attn = rms_norm(self._fuse(tokens, hidden), self.attention_norm, eps=self.eps)
-        k = self.wk(normed_attn).view(-1, self.num_kv_heads, self.head_dim)
-        v = self.wv(normed_attn).view(-1, self.num_kv_heads, self.head_dim)
+        if self.wkv is not None:
+            kv = self.wkv(normed_attn)
+            k_dim = self.num_kv_heads * self.head_dim
+            k = kv[:, :k_dim].view(-1, self.num_kv_heads, self.head_dim)
+            v = kv[:, k_dim:].view(-1, self.num_kv_heads, self.head_dim)
+        else:
+            k = self.wk(normed_attn).view(-1, self.num_kv_heads, self.head_dim)
+            v = self.wv(normed_attn).view(-1, self.num_kv_heads, self.head_dim)
         write_bf16_kv_cache(k.squeeze(1), v.squeeze(1), self.kv.k[0], self.kv.v[0], write_pages)
         idx = self.indexer
-        k_raw = F.linear(normed_attn, idx.wk_weights_proj)[:, :idx.head_dim]
+        k_raw = F.linear(normed_attn, idx.wk_weights_proj[:idx.head_dim])
         fused_k_norm_scatter(k_raw, idx.k_norm_weight, idx.k_norm_bias, self.kv.page_aux["idx.0"], write_pages, eps=idx.eps)
 
     @torch.inference_mode()

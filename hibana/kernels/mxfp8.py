@@ -23,7 +23,32 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from hibana.engine.config import current as _current_config
 from hibana.kernels.builds import load_cuda_extension
+
+
+def _bf16_exact_cap(m: int) -> bool:
+    """Keep BF16 activations (avoiding E4M3 quantization) through M=64 when HIBANA_STABLE_NUMERICS=1."""
+    return 33 <= m <= 64 and _current_config().stable_numerics
+
+
+def _small_m_gemm_chunked(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    *,
+    out_dtype: torch.dtype = torch.bfloat16,
+    act_relu2: bool = False,
+    clamp_scale: float = 16.0,
+) -> torch.Tensor:
+    m = x.shape[0]
+    if m <= 32:
+        return _small_m_gemm(x, weight, weight_scale, out_dtype=out_dtype, act_relu2=act_relu2, clamp_scale=clamp_scale)
+    parts = [
+        _small_m_gemm(x[s : s + 32], weight, weight_scale, out_dtype=out_dtype, act_relu2=act_relu2, clamp_scale=clamp_scale)
+        for s in range(0, m, 32)
+    ]
+    return torch.cat(parts, dim=0)
 
 FP8_MAX = 448.0
 _SMALL_SRC = Path(__file__).resolve().parent / "csrc" / "mxfp8_small.cu"
@@ -522,8 +547,8 @@ class Mxfp8Linear:
         m, k = x2.shape
         if not x2.is_cuda or k < 128 or self.out_features < 16:
             return clamped_relu2(self(x), clamp_scale)
-        if m <= 32:
-            return _small_m_gemm(x2, self.weight, self.weight_scale, act_relu2=True, clamp_scale=clamp_scale).view(
+        if m <= 32 or _bf16_exact_cap(m):
+            return _small_m_gemm_chunked(x2, self.weight, self.weight_scale, act_relu2=True, clamp_scale=clamp_scale).view(
                 *lead, self.out_features
             )
         if m <= 64 and can_sm121_mxfp8(m, self.out_features, k, x2.device) and x2.dtype == torch.bfloat16:
@@ -566,8 +591,8 @@ class Mxfp8Linear:
             return torch.empty((*lead, self.out_features), dtype=out_dtype, device=x.device)
         if not x2.is_cuda or k < 128 or self.out_features < 16:
             return (x2.float() @ self.dequantize().T).to(out_dtype).view(*lead, self.out_features)
-        if m <= 32:
-            return _small_m_gemm(x2, self.weight, self.weight_scale, out_dtype=out_dtype).view(
+        if m <= 32 or _bf16_exact_cap(m):
+            return _small_m_gemm_chunked(x2, self.weight, self.weight_scale, out_dtype=out_dtype).view(
                 *lead, self.out_features
             )
         if m <= 64 and can_sm121_mxfp8(m, self.out_features, k, x2.device) and x2.dtype == torch.bfloat16:
@@ -590,6 +615,9 @@ def dense_clamped_relu2_ffn(
     m = x2.shape[0]
     if m == 0:
         return torch.empty((*lead, w2.out_features), dtype=torch.bfloat16, device=x.device)
+    if _bf16_exact_cap(m):
+        h = w1.forward_relu2(x2, clamp_scale=clamp_scale)
+        return w2(h).view(*lead, w2.out_features)
     if (
         x2.is_cuda and 33 <= m <= 64 and x2.dtype == torch.bfloat16
         and can_sm121_mxfp8(m, w1.out_features, w1.in_features, x2.device)

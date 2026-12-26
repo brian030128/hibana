@@ -14,6 +14,8 @@ import bisect
 import contextlib
 import dataclasses
 import json
+import logging
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -34,6 +36,7 @@ from hibana.api.detok import Detokenizer
 from hibana.api.parsers.reasoning import ReasoningParser
 from hibana.api.parsers.tools import TOOL_CALL_START, has_tool_call, parse_tool_calls
 from hibana.api.validation import _output_spec, _sampling_from, _stops, _template_kwargs
+from hibana.engine import config as engine_config
 from hibana.engine.loop import EngineUnavailable, Ticket, EngineLoop
 from hibana.engine.grammar import Grammars
 from hibana.engine.sampler import InvalidRequest
@@ -43,6 +46,7 @@ from hibana.tokenizer import SnapshotTokenizer
 
 
 MAX_CHOICES = 16  # n per chat request: the scheduler queues what exceeds four running
+log = logging.getLogger(__name__)
 
 
 def _memory_gib() -> dict:
@@ -104,19 +108,23 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
     def _guard(messages: list[dict], body: dict) -> tuple[list[dict], refusal_guard.Refusals | None]:
         """The messages to render (with a reminder after repeated refusals) and, when the server ends the turn
         itself, the refusals that made it (api/refusal_guard.py)."""
+        if not engine_config.current().refusal_guard:
+            return messages, None
         action, found = refusal_guard.decide(messages, body)
         if action == "nudge":
             guard_stats["refusal_reminders"] += 1
+            log.warning("refusal_guard nudge: tool=%s count=%d text=%r", found.tool, found.count, found.text[:160])
             return [*messages, refusal_guard.reminder(found)], None
         if action == "stop":
             guard_stats["refusal_stops"] += 1
+            log.warning("refusal_guard stop: tool=%s count=%d text=%r", found.tool, found.count, found.text[:160])
             return messages, found
         return messages, None
     grammar_builder = [grammars]  # made from the tokenizer on the first constrained request
 
     def _constraint(spec: tuple[str, object], tools: list | None, in_reasoning: bool, thinking: bool = True):
         """The request's Constraint (engine/grammar.py); compiling runs off the event loop."""
-        if chat_format in ("inkling", "muse"):
+        if chat_format in ("inkling", "glm", "muse"):
             raise InvalidRequest("constrained output (response_format, a required or named tool_choice) "
                                  "is not supported for this target")
         if grammar_builder[0] is None:  # the served target's vocabulary: the masks cover its logits rows
@@ -836,7 +844,15 @@ def _split_chat(text: str, in_reasoning: bool, tools: list | None, chat_format: 
     return rp.reasoning, content, calls
 
 
-def _serve_http(app, host: str, port: int) -> None:
+def _serve_http(
+    app,
+    host: str,
+    port: int,
+    *,
+    ssl_certfile: str | None = None,
+    ssl_keyfile: str | None = None,
+    ssl_ca_certs: str | None = None,
+) -> None:
     """uvicorn.run, except that a handled SIGTERM ends here instead of being raised again once the server stops: in
     a container the server is PID 1 and ignores it, but run directly (from the venv, as the launchers do) it would end
     the process before the engine drains and its cached prefixes persist."""
@@ -851,7 +867,17 @@ def _serve_http(app, host: str, port: int) -> None:
                 yield
                 self._captured_signals.clear()
 
-    Server(uvicorn.Config(app, host=host, port=port, log_level="warning", timeout_graceful_shutdown=30)).run()
+    cfg = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level="warning",
+        timeout_graceful_shutdown=30,
+        ssl_certfile=ssl_certfile,
+        ssl_keyfile=ssl_keyfile,
+        ssl_ca_certs=ssl_ca_certs,
+    )
+    Server(cfg).run()
 
 
 def _persist_prefixes(ex, engine, log) -> None:
@@ -870,9 +896,13 @@ def _queue_depth(profile_max_queued: int, max_batch: int, configured: int = 0) -
 def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp", state_strategy: str = "snapshots", draft_precision: str = 'bf16',
           traces: str | None = None, traces_max_mib: int = 32768, draft_dir: str | None = None,
           accept_default: tuple[int, float] = (1, 0.0), target: str | None = None, max_context: int | None = None,
-          max_batch: int = 4, accept_soft: float = 0.0, accept_soft_gate: tuple[int, float] = (1, 0.0)) -> None:
+          max_batch: int = 4, accept_soft: float = 0.0, accept_soft_gate: tuple[int, float] = (1, 0.0),
+          https: bool = False, ssl_certfile: str | None = None, ssl_keyfile: str | None = None,
+          ssl_ca_certs: str | None = None) -> None:
+    from pathlib import Path
     from hibana.cache.spec_budget import SpecConfig
     from hibana.api.validation import set_accept_default
+    from hibana.launch import tls
 
     if (accept_default != (1, 0.0) or accept_soft) and not spec:
         raise ValueError('a relaxed acceptance default requires speculation')
@@ -882,7 +912,24 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
         raise ValueError('draft precision requires speculation')
     if draft_dir is not None and not spec:
         raise ValueError('a draft directory requires speculation')
+    cert, key, ca = (None, None, None)
+    if get_tp_info().is_primary() and (https or ssl_certfile or ssl_keyfile):
+        from hibana.engine.config import current as _current_cfg
+        from hibana.launch.settings import former as _former
+        data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+        res_dir = Path(_current_cfg().results) if _current_cfg().results else _former(data_home / "hibana", data_home / "sharar")
+        cert, key, ca = tls.prepare_server_tls(
+            https=https, ssl_certfile=ssl_certfile, ssl_keyfile=ssl_keyfile,
+            ssl_ca_certs=ssl_ca_certs, results=res_dir, host=host,
+        )
     served = targets.get(target)
+    if served.family == "glm54":
+        from hibana.v1.models.glm54.loop import serve_glm54
+        serve_glm54(
+            host, port, log=log, spec=spec, target=served.name, max_context=max_context,
+            draft_dir=draft_dir, ssl_certfile=cert, ssl_keyfile=key, ssl_ca_certs=ca,
+        )
+        return
     spec_config = SpecConfig(proposer, spec, state_strategy, draft_precision, draft_dir) if spec else None
     if spec_config is not None:
         from hibana.proposers.factory import draft_snapshot
@@ -971,13 +1018,15 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
         "mamba_ssm_dtype": "float32" if ex.ssm_format.kind == "fp32" else ex.ssm_format.describe(),
         "traces": {"dir": str(sink.directory), "max_mib": traces_max_mib} if sink is not None else None,
         "vision": getattr(model, "vision", None) is not None,  # image input (HIBANA_VISION)
+        "tls": cert is not None,
     }
     engine = EngineLoop(sched)
     engine.start()
     app = create_app(engine, tok, tmpl, describe, vision=getattr(model, "vision", None))
-    log(f"serving on http://{host}:{port}")
+    scheme = "https" if cert is not None else "http"
+    log(f"serving on {scheme}://{host}:{port}")
     try:
-        _serve_http(app, host, port)
+        _serve_http(app, host, port, ssl_certfile=cert, ssl_keyfile=key, ssl_ca_certs=ca)
     finally:
         engine.drain(timeout=5)
         engine.thread.join(timeout=6)

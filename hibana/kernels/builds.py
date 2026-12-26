@@ -26,7 +26,7 @@ _builds: list[threading.Thread] = []
 
 def load_cuda_extension(prefix: str, src: Path, *, extra_cuda_cflags: list[str] | None = None):
     """Build (or load cached) JIT CUDA extension keyed by SHA-256 of `src`, arch, and `extra_cuda_cflags`."""
-    from torch.utils.cpp_extension import load
+    from hibana.kernels.jit import load
 
     from hibana.hardware.gb10 import build_tag
 
@@ -47,8 +47,8 @@ def load_cuda_extension(prefix: str, src: Path, *, extra_cuda_cflags: list[str] 
 def needed(target, cfg, tp_size: int = 1) -> list:
     """The extension loaders serving `target` under `cfg` calls at its first uses. A loader missing here still builds
     at its first use, as before; one listed that the target never calls only costs its build."""
-    from hibana.kernels import (fp8_gemv_cuda, gdn_verify, inkling, kv_copy, nemotron_moe, nf12, nvfp4_moe,
-                                verify_attn_cuda, w3)
+    from hibana.kernels import (accept_match, fp8_gemv_cuda, gdn_verify, inkling, kv_copy, nemotron_moe, nf12,
+                                nvfp4_moe, shortlist_rescore, verify_attn_cuda, w3)
     spec = cfg.spec not in (None, "", "0")  # the server installs its resolved depth; None: a tool without speculation
     loaders = []
     if target.family == "inkling":
@@ -75,8 +75,12 @@ def needed(target, cfg, tp_size: int = 1) -> list:
             loaders += [inkling._module, fp8_gemv_cuda._module]
         if not ple.resident_on(cfg.ple_resident, tp_size):  # a table in device memory never reads the host maps
             loaders.append(ple._native)
+    if spec:
+        loaders.append(accept_match._module)
     if cfg.w3_decode or (spec and cfg.proposer == "mtp" and cfg.draft_head != "fp8"):  # 3-bit decode, or an MTP 2/3-bit draft head
         loaders.append(w3._module)
+    if spec and cfg.proposer == "mtp" and cfg.draft_head != "fp8":
+        loaders.append(shortlist_rescore._module)
     if target.family == "qwen38" and cfg.ssm_state == "fp32" and spec:
         loaders.append(gdn_verify.module)
     if target.family == "qwen38" and cfg.kv_format == "nvfp4" and cfg.verify_attention == "auto":

@@ -636,6 +636,7 @@ void launch(torch::Tensor y, torch::Tensor ws, torch::Tensor counters, torch::Te
 //   fc2      grid (H / 128, min(pairs, 512)): the same loop over each pair's quantized h; FP32 y per pair (BF16 when
 //            the caller asks for its pairs in BF16: half the traffic of the widest tensor of a prefill call).
 //   combine  out[r] = bf16(sum_k w[r, k] * y[r, k]) in selection order.
+
 namespace moe {
 
 // Programmatic dependent launch (Nemotron's decode calls, `run`): a kernel may start under the previous one's tail; it
@@ -740,14 +741,45 @@ __global__ void __launch_bounds__(512) prep_kernel(const Params p) {
     return;
   }
   __shared__ int count[kE], slot[kE], start[kE + 1];
-  __shared__ int ids[kOrderInKernel];
+  __shared__ int16_t ids[kOrderInKernel];
+  __shared__ uint16_t chunk_val[kE][17];
+  __shared__ uint8_t local_rank[kOrderInKernel];
   const int tid = threadIdx.x, lane = tid & 31, P = p.M * p.topk;
-  count[tid] = 0;  // 512 threads, one expert each
-  __syncthreads();
-  for (int i = tid; i < P; i += 512) {
-    const int e = local_expert(p, p.ids[i]);
-    if (p.sort) ids[i] = e;
-    if (e >= 0) atomicAdd(count + e, 1);  // integer counts: the result does not depend on the order
+  const bool parallel_sort = p.sort && P > 128;
+  const int cs = (P + 15) >> 4;
+  if (parallel_sort) {
+#pragma unroll
+    for (int c = 0; c < 16; ++c) chunk_val[tid][c] = 0;
+    for (int i = tid; i < P; i += 512) ids[i] = static_cast<int16_t>(local_expert(p, p.ids[i]));
+    __syncthreads();
+    if (tid < 16) {
+      const int lo = tid * cs, hi = min(lo + cs, P);
+      for (int i = lo; i < hi; ++i) {
+        const int e = ids[i];
+        if (e >= 0) {
+          const uint16_t r = chunk_val[e][tid];
+          local_rank[i] = static_cast<uint8_t>(r);
+          chunk_val[e][tid] = r + 1;
+        }
+      }
+    }
+    __syncthreads();
+    uint16_t sum = 0;
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+      const uint16_t v = chunk_val[tid][c];
+      chunk_val[tid][c] = sum;
+      sum += v;
+    }
+    count[tid] = sum;
+  } else {
+    count[tid] = 0;  // 512 threads, one expert each
+    __syncthreads();
+    for (int i = tid; i < P; i += 512) {
+      const int e = local_expert(p, p.ids[i]);
+      if (p.sort) ids[i] = static_cast<int16_t>(e);
+      if (e >= 0) atomicAdd(count + e, 1);  // integer counts: the result does not depend on the order
+    }
   }
   __syncthreads();
   if (tid < 32) {  // distinct experts in ascending id, and their exclusive starts
@@ -799,7 +831,12 @@ __global__ void __launch_bounds__(512) prep_kernel(const Params p) {
     }
   }
   __syncthreads();
-  if (p.sort && count[tid] > 0) {  // the expert's pairs in pair order
+  if (parallel_sort) {
+    for (int i = tid; i < P; i += 512) {
+      const int e = ids[i];
+      if (e >= 0) p.order[start[slot[e]] + chunk_val[e][i / cs] + local_rank[i]] = i;
+    }
+  } else if (p.sort && count[tid] > 0) {  // the expert's pairs in pair order
     int pos = start[slot[tid]];
     for (int i = 0; i < P; ++i)
       if (ids[i] == tid) p.order[pos++] = i;
@@ -1092,17 +1129,22 @@ __device__ __forceinline__ void pass(const Params& p, float (*hsm)[kPass + 1], S
       for (int half = 0; half < 2; ++half) {
         const int m = mt * 16 + g + 8 * half;
         float h[4][2], amax = 0.f;
+        if (m < rows) {
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt)
+          for (int nt = 0; nt < 4; ++nt)
 #pragma unroll
-          for (int i = 0; i < 2; ++i) {
-            float u = acc[mt][nt][2 * half + i] * rs[nt * 8 + 2 * t + i];
-            if constexpr (S::CLAMP > 0.f) u = bf16r(S::CLAMP * tanhf(u * (1.f / S::CLAMP)));
-            else u = bf16r(u);
-            u = fmaxf(u, 0.f);
-            h[nt][i] = bf16r(u * u);
-            amax = fmaxf(amax, h[nt][i]);
-          }
+            for (int i = 0; i < 2; ++i) {
+              float u = acc[mt][nt][2 * half + i] * rs[nt * 8 + 2 * t + i];
+              if (u > 0.f) {
+                if constexpr (S::CLAMP > 0.f) u = bf16r(S::CLAMP * tanhf(u * (1.f / S::CLAMP)));
+                else u = bf16r(u);
+                h[nt][i] = bf16r(u * u);
+                amax = fmaxf(amax, h[nt][i]);
+              } else {
+                h[nt][i] = 0.f;
+              }
+            }
+        }
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
         if (m < rows) {
@@ -1169,22 +1211,28 @@ __device__ __forceinline__ void pass(const Params& p, float (*hsm)[kPass + 1], S
 // the same kernel costs decode about 15% in occupancy), 4 everything else.
 template <class S, bool FC1, int MTMAX>
 __global__ void __launch_bounds__(kWarps * 32) gemm_kernel(const Params p) {
-  const int d = blockIdx.y;
   if (FC1 || MTMAX > 1) grid_wait();  // the plan (prep); a decode fc2 reads it under fc1's tail: prep completed first
-  if (d >= __ldg(p.plan)) return;
-  const int e = __ldg(p.plan + kPlanExp + d), s0 = __ldg(p.plan + kPlanStart + d), n = __ldg(p.plan + kPlanStart + d + 1) - s0;
+  const int n_active = __ldg(p.plan);
   __shared__ float hsm[FC1 && S::GATED ? MTMAX * 16 : 1][kPass + 1];
   if constexpr (MTMAX == 1) {
-    pass<S, FC1, 1, false, kPass>(p, hsm, nullptr, e, p.order + s0, n);
+    for (int d = blockIdx.y; d < n_active; d += gridDim.y) {
+      const int e = __ldg(p.plan + kPlanExp + d), s0 = __ldg(p.plan + kPlanStart + d), n = __ldg(p.plan + kPlanStart + d + 1) - s0;
+      pass<S, FC1, 1, false, kPass>(p, hsm, nullptr, e, p.order + s0, n);
+      if (d + static_cast<int>(gridDim.y) < n_active) __syncthreads();
+    }
   } else {
     __shared__ Staged<kPass> st;
-    for (int base = 0; base < n; base += kPass) {
-      const int rows = min(kPass, n - base);
-      const int* list = p.order + s0 + base;
-      if (rows <= 16) pass<S, FC1, 1, true>(p, hsm, &st, e, list, rows);
-      else if (rows <= 32) pass<S, FC1, 2, true>(p, hsm, &st, e, list, rows);
-      else if (rows <= 48) pass<S, FC1, 3, true>(p, hsm, &st, e, list, rows);
-      else pass<S, FC1, 4, true>(p, hsm, &st, e, list, rows);
+    for (int d = blockIdx.y; d < n_active; d += gridDim.y) {
+      const int e = __ldg(p.plan + kPlanExp + d), s0 = __ldg(p.plan + kPlanStart + d), n = __ldg(p.plan + kPlanStart + d + 1) - s0;
+      for (int base = 0; base < n; base += kPass) {
+        const int rows = min(kPass, n - base);
+        const int* list = p.order + s0 + base;
+        if (rows <= 16) pass<S, FC1, 1, true>(p, hsm, &st, e, list, rows);
+        else if (rows <= 32) pass<S, FC1, 2, true>(p, hsm, &st, e, list, rows);
+        else if (rows <= 48) pass<S, FC1, 3, true>(p, hsm, &st, e, list, rows);
+        else pass<S, FC1, 4, true>(p, hsm, &st, e, list, rows);
+      }
+      if (d + static_cast<int>(gridDim.y) < n_active) __syncthreads();
     }
   }
 }
@@ -1206,12 +1254,7 @@ __device__ __forceinline__ void wide_pass(const Params& p, float (*hsm)[kPass + 
 
 template <class S, bool FC1>
 __global__ void __launch_bounds__(kWarps * 32) gemm_pass_kernel(const Params p) {
-  const int w = blockIdx.y;
-  if (w >= __ldg(p.plan + kPlanWork)) return;
-  const int d = __ldg(p.work + 2 * w), base = __ldg(p.work + 2 * w + 1);
-  const int e = __ldg(p.plan + kPlanExp + d), s0 = __ldg(p.plan + kPlanStart + d), n = __ldg(p.plan + kPlanStart + d + 1) - s0;
-  const int rows = min(kPass, n - base);
-  const int* list = p.order + s0 + base;
+  const int n_work = __ldg(p.plan + kPlanWork);
   __shared__ union Smem {
     struct {
       Staged<kPass> st;
@@ -1219,7 +1262,14 @@ __global__ void __launch_bounds__(kWarps * 32) gemm_pass_kernel(const Params p) 
     } loop;
     float hsm[FC1 && S::GATED ? kPass : 1][kPass + 1];
   } sm;
-  wide_pass<S, FC1, 1>(p, sm.hsm, &sm.loop.st, &sm.loop.ws, e, list, rows);
+  for (int w = blockIdx.y; w < n_work; w += gridDim.y) {
+    const int d = __ldg(p.work + 2 * w), base = __ldg(p.work + 2 * w + 1);
+    const int e = __ldg(p.plan + kPlanExp + d), s0 = __ldg(p.plan + kPlanStart + d), n = __ldg(p.plan + kPlanStart + d + 1) - s0;
+    const int rows = min(kPass, n - base);
+    const int* list = p.order + s0 + base;
+    wide_pass<S, FC1, 1>(p, sm.hsm, &sm.loop.st, &sm.loop.ws, e, list, rows);
+    if (w + static_cast<int>(gridDim.y) < n_work) __syncthreads();
+  }
 }
 
 template <class S>
@@ -1246,7 +1296,7 @@ template <class S>
 torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, torch::Tensor order,
                   torch::Tensor planes13, torch::Tensor scales13, torch::Tensor row13,
                   torch::Tensor planes2, torch::Tensor scales2, torch::Tensor row2, int64_t lut, int64_t lut2, int64_t e_lo,
-                  int64_t wide_rows, int64_t pairs, torch::Tensor fc1_luts, torch::Tensor fc2_luts) {
+                  int64_t wide_rows, int64_t pairs, torch::Tensor fc1_luts, torch::Tensor fc2_luts, int64_t max_experts = 0) {
   constexpr int kH = S::H, kI = S::I, kN1 = S::N1;
   const int M = x.size(0), topk = ids.dim() == 2 ? ids.size(1) : 0, P = M * topk;
   TORCH_CHECK(ids.dim() == 2 && ids.dtype() == at::kInt && ids.is_contiguous() && ids.size(0) == M && topk >= 1 && topk <= S::TOPK,
@@ -1276,10 +1326,12 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
   TORCH_CHECK(static_cast<int64_t>(M) * kH < (int64_t{1} << 32) && static_cast<int64_t>(P) * kI < (int64_t{1} << 32),
               "too many rows or pairs for one call");
   auto i32 = x.options().dtype(at::kInt), u8 = x.options().dtype(at::kByte), f32 = x.options().dtype(at::kFloat);
+  TORCH_CHECK(max_experts >= 0, "max_experts must be >= 0");
   auto plan = torch::empty({kPlanWords + 1}, i32);
-  const int slots = std::min<int64_t>(P, E);
+  const int max_possible = std::min<int64_t>(P, E);
+  const int slots = (max_experts > 0) ? std::min<int64_t>(max_possible, max_experts) : max_possible;
   const bool wide = M >= wide_rows;
-  const int work_cap = slots + (P + kPass - 1) / kPass;  // sum over slots of ceil(n / kPass) <= slots + P / kPass
+  const int work_cap = max_possible + (P + kPass - 1) / kPass;  // sum over active experts of ceil(n / kPass) <= max_possible + P / kPass
   auto work = wide ? torch::empty({2 * work_cap}, i32) : torch::Tensor();
   auto sorted = sort ? torch::empty({P}, i32) : order;
   auto xq = torch::empty({M, kH}, u8);
@@ -1303,9 +1355,8 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
            has_fc2_luts ? (const int64_t*)fc2_luts.data_ptr() : nullptr, M, topk,
            topk == 1 ? 0u : static_cast<uint32_t>(0xFFFFFFFFu / topk + 1), static_cast<int>(e_lo), static_cast<int>(E), sort};
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
-  // Nemotron's decode calls chain their four launches (and the small-call kernels around them, `nemotron_moe.cu`) by
-  // programmatic dependent launch; the arithmetic is the same either way
-  const bool pdl = !S::GATED && M <= 16;
+  // Non-gated decode/verify calls (M <= 64) chain their launches by programmatic dependent launch; the arithmetic is identical.
+  const bool pdl = !S::GATED && M <= 64;
   auto launch = [&](void (*kernel)(const Params), dim3 grid, dim3 block) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = grid;
@@ -1326,8 +1377,8 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
     gemm_pass_kernel<S, true><<<dim3(kN1 / kBlockRows, work_cap), kWarps * 32, 0, stream>>>(p);
     gemm_pass_kernel<S, false><<<dim3(kH / kBlockRows, work_cap), kWarps * 32, 0, stream>>>(p);
   } else {
-    gemm_kernel<S, true, 4><<<dim3(kN1 / kBlockRows, slots), kWarps * 32, 0, stream>>>(p);
-    gemm_kernel<S, false, 4><<<dim3(kH / kBlockRows, slots), kWarps * 32, 0, stream>>>(p);
+    launch(gemm_kernel<S, true, 4>, dim3(kN1 / kBlockRows, slots), kWarps * 32);
+    launch(gemm_kernel<S, false, 4>, dim3(kH / kBlockRows, slots), kWarps * 32);
   }
   if (pairs == 1 || pairs == 2) {  // the caller sums them (flashnext_fused.moe_combine_pairs: this combine's arithmetic, fused with the next step)
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1424,7 +1475,7 @@ std::vector<torch::Tensor> quant_groups(torch::Tensor x) {
 torch::Tensor w3_moe(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, torch::Tensor order,
                      torch::Tensor planes13, torch::Tensor scales13, torch::Tensor row13,
                      torch::Tensor planes2, torch::Tensor scales2, torch::Tensor row2, int64_t lut, int64_t lut2, int64_t e_lo,
-                     int64_t wide_rows, int64_t pairs, torch::Tensor fc1_luts, torch::Tensor fc2_luts) {
+                     int64_t wide_rows, int64_t pairs, torch::Tensor fc1_luts, torch::Tensor fc2_luts, int64_t max_experts = 0) {
   using namespace moe;
   TORCH_CHECK(x.dim() == 2 && x.size(0) >= 1, "w3_moe: x must be [M, H] with M >= 1");
   TORCH_CHECK(pairs >= 0 && pairs <= 3, "pairs: 0 (the sum), 1 (FP32 pairs), 2 (BF16 pairs) or 3 (the sum of BF16 pairs)");
@@ -1432,15 +1483,15 @@ torch::Tensor w3_moe(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, 
   TORCH_CHECK(planes13.dim() >= 2 && row13.dim() == 2, "experts: planes [E, N/32, ...], row scales [E, N]");
   const int64_t width = x.size(1), fc1 = row13.size(1);
   if (width == FlashNextShape::H && fc1 == FlashNextShape::N1)
-    return run<FlashNextShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs, fc1_luts, fc2_luts);
+    return run<FlashNextShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs, fc1_luts, fc2_luts, max_experts);
   if (width == InklingShape::H && fc1 == InklingShape::N1)
-    return run<InklingShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs, fc1_luts, fc2_luts);
+    return run<InklingShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs, fc1_luts, fc2_luts, max_experts);
   if (width == Qwen4Shape::H && fc1 == Qwen4Shape::N1)
-    return run<Qwen4Shape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs, fc1_luts, fc2_luts);
+    return run<Qwen4Shape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs, fc1_luts, fc2_luts, max_experts);
   if (width == NemotronShape::H && fc1 == NemotronShape::N1)
-    return run<NemotronShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs, fc1_luts, fc2_luts);
+    return run<NemotronShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs, fc1_luts, fc2_luts, max_experts);
   if (width == NemoChonkShape::H && fc1 == NemoChonkShape::N1)
-    return run<NemoChonkShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs, fc1_luts, fc2_luts);
+    return run<NemoChonkShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs, fc1_luts, fc2_luts, max_experts);
   TORCH_CHECK(false, "w3_moe: no expert geometry with x width ", width, " and ", fc1, " fc1 rows per expert");
   return torch::Tensor();
 }
@@ -1488,7 +1539,13 @@ torch::Tensor w3_gemm_wide(torch::Tensor x, torch::Tensor x_scale, torch::Tensor
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("w3_moe", &w3_moe, "routed experts in the 3-bit format (Flash-Next gated, Nemotron ReLU^2), any row count (SM120/121)");
+  m.def("w3_moe", &w3_moe, "routed experts in the 3-bit format (Flash-Next gated, Nemotron ReLU^2), any row count (SM120/121)",
+        py::arg("x"), py::arg("ids"), py::arg("weights"), py::arg("order"),
+        py::arg("planes13"), py::arg("scales13"), py::arg("row13"),
+        py::arg("planes2"), py::arg("scales2"), py::arg("row2"),
+        py::arg("lut"), py::arg("lut2"), py::arg("e_lo"),
+        py::arg("wide_rows"), py::arg("pairs"), py::arg("fc1_luts"), py::arg("fc2_luts"),
+        py::arg("max_experts") = 0);
   m.def("quant_groups", &quant_groups, "per-(row, 32-group) e4m3 quantization of a bf16 matrix");
   m.def("w3_gemm", &w3_gemm, "3-bit (or 2-bit) weight, e4m3 activation tensor-core GEMM for M <= 64 (SM120/121)",
         py::arg("x"), py::arg("x_scale"), py::arg("planes"), py::arg("scales"), py::arg("row_scale"),

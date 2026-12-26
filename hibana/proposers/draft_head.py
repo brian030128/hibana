@@ -131,7 +131,9 @@ class ShortlistHead:
     def _argmax(self, flat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         logits = self._logits(flat)
         if self.rescore:
-            cand, exact = self._shortlist(flat, logits, self.rescore)
+            cand, exact, is_sorted = self._shortlist(flat, logits, self.rescore)
+            if is_sorted:
+                return cand[:, 0], logits
             return cand.gather(-1, exact.argmax(-1, keepdim=True)).squeeze(-1), logits
         return self._global(logits.argmax(-1)), logits
 
@@ -139,11 +141,16 @@ class ShortlistHead:
         flat = x.reshape(-1, x.shape[-1])
         logits = self._logits(flat)
         if self.rescore:
-            cand, exact = self._shortlist(flat, logits, max(self.rescore, k))
-            values, order = exact.topk(k, dim=-1)
+            cand, exact, is_sorted = self._shortlist(flat, logits, max(self.rescore, k))
+            if is_sorted:
+                values, ids = exact[:, :k], cand[:, :k]
+            else:
+                values, order = exact.topk(k, dim=-1)
+                ids = cand.gather(-1, order)
             scale = _weight_scale(self.source)
-            scale = scale.float().reshape(()) if scale is not None and not _is_mxfp8_scale(self.source, scale) else 1.0
-            values, ids = (values * scale).to(torch.bfloat16), cand.gather(-1, order)
+            if scale is not None and not _is_mxfp8_scale(self.source, scale):
+                values = values * scale.float().reshape(())
+            values = values.to(torch.bfloat16)
         else:
             values, local = logits.topk(k, dim=-1)
             ids = self._global(local)
@@ -159,27 +166,39 @@ class ShortlistHead:
         if self.real_rows is not None and logits.shape[-1] > self.real_rows:
             logits = logits.float().masked_fill(torch.arange(logits.shape[-1], device=logits.device) >= self.real_rows, float('-inf'))
         if self.rescore:
-            cand, exact = self._shortlist(flat, logits, max(self.rescore, r))
-            values, order = exact.topk(r, dim=-1)
+            cand, exact, is_sorted = self._shortlist(flat, logits, max(self.rescore, r))
+            if is_sorted:
+                values, ids = exact[:, :r], cand[:, :r]
+            else:
+                values, order = exact.topk(r, dim=-1)
+                ids = cand.gather(-1, order)
             scale = _weight_scale(self.source)
-            mult = scale.float().reshape(()) if scale is not None and not _is_mxfp8_scale(self.source, scale) else 1.0
-            values, ids = values * mult, cand.gather(-1, order)
+            if scale is not None and not _is_mxfp8_scale(self.source, scale):
+                values = values * scale.float().reshape(())
         else:
             values, local = logits.topk(r, dim=-1)
             values, ids = values.float(), self._global(local)
         return ids.view(*x.shape[:-1], r), values.view(*x.shape[:-1], r)
 
-    def _shortlist(self, x: torch.Tensor, logits: torch.Tensor, r: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def _shortlist(self, x: torch.Tensor, logits: torch.Tensor, r: int) -> tuple[torch.Tensor, torch.Tensor, bool]:
         """The shortlist's global ids [M, r] and their logits by the target head's FP8 rows, without the
-        common weight scale (an MXFP8 head's per-block scales are applied) [M, r]."""
-        cand = self._global(logits.topk(r, dim=-1).indices)
-        rows = self.source.weight[cand].float()  # [M, r, K] of the target's head
+        common weight scale (an MXFP8 head's per-block scales are applied) [M, r], plus whether already sorted desc."""
         scale = _weight_scale(self.source)
-        if _is_mxfp8_scale(self.source, scale):
+        is_mxfp8 = _is_mxfp8_scale(self.source, scale)
+        w = self.source.weight
+        ws = scale if is_mxfp8 else None
+        if logits.is_cuda:
+            from hibana.kernels.shortlist_rescore import can_shortlist_rescore, shortlist_rescore
+            if can_shortlist_rescore(logits, x, w, ws, self.ids, r):
+                cand, exact = shortlist_rescore(logits, x, w, ws, self.ids, r)
+                return cand, exact, True
+        cand = self._global(logits.topk(r, dim=-1).indices)
+        rows = w[cand].float()  # [M, r, K] of the target's head
+        if is_mxfp8:
             from hibana.kernels.mxfp8 import e8m0_to_f32
             m, cr, k = rows.shape
             rows = (rows.view(m, cr, k // 32, 32) * e8m0_to_f32(scale[cand])[..., None]).reshape(m, cr, k)
-        return cand, torch.bmm(rows, x.float().unsqueeze(-1)).squeeze(-1)
+        return cand, torch.bmm(rows, x.float().unsqueeze(-1)).squeeze(-1), False
 
 
 def _pad_rows(ids: torch.Tensor, multiple: int) -> torch.Tensor:

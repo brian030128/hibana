@@ -1,5 +1,8 @@
 """kernels/builds.py: the extensions a target uses compile in child processes while the weights load, the server
-loading each at its first use as before; `wait` returns once they are done."""
+loading each at its first use as before; `wait` returns once they are done. kernels/jit.py: a build lock no process
+holds is removed, any other is left for torch to wait on."""
+import errno
+import fcntl
 import os
 import subprocess
 import sys
@@ -10,7 +13,7 @@ import pytest
 
 from hibana import target as targets
 from hibana.engine.config import EngineConfig
-from hibana.kernels import builds
+from hibana.kernels import builds, jit
 
 
 def test_a_child_builds_each_needed_extension_without_loading_it_in_the_server(tmp_path, monkeypatch):
@@ -127,3 +130,67 @@ def test_speculation_decides_the_draft_kernels():
     assert gdn not in names("qwen38", HIBANA_SPEC=15, HIBANA_SSM_STATE="int8")
     assert "hibana.kernels.verify_attn_cuda.module" in names("qwen38", HIBANA_KV_FORMAT="nvfp4")
     assert "hibana.kernels.verify_attn_cuda.module" not in names("qwen38", HIBANA_KV_FORMAT="nvfp4", HIBANA_VERIFY_ATTENTION="fa2")
+
+
+def test_a_build_lock_is_removed_only_when_no_process_holds_it(tmp_path):
+    lock = tmp_path / "lock"
+    lock.touch()
+    assert jit._remove_unheld_lock(lock) == 0 and not lock.exists()  # a killed build's lock
+    lock.touch()
+    holder = subprocess.Popen([sys.executable, "-c", f"f = open({str(lock)!r}); print(flush=True); input()"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        holder.stdout.readline()  # it has the lock open, as a live build does
+        assert jit._remove_unheld_lock(lock) == jit._BUSY and lock.exists()
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_a_build_lock_it_cannot_check_is_kept(tmp_path, monkeypatch):
+    """A swapped lock and a refused lease (another user's lock, a filesystem without leases) are left for torch."""
+    lock = tmp_path / "lock"
+    lock.touch()
+    lease = fcntl.fcntl
+
+    def swap(fd, *args):
+        lock.unlink()
+        lock.touch()  # another build took the lock between the open and the check
+        return lease(fd, *args)
+
+    monkeypatch.setattr(jit.fcntl, "fcntl", swap)
+    assert jit._remove_unheld_lock(lock) == jit._BUSY and lock.exists()
+
+    def refused(fd, *args):
+        raise OSError(errno.EACCES, "lease refused")
+
+    monkeypatch.setattr(jit.fcntl, "fcntl", refused)
+    assert jit._remove_unheld_lock(lock) == jit._UNVERIFIED and lock.exists()
+
+
+def test_jit_load_creates_missing_build_directory(tmp_path, monkeypatch):
+    import torch.utils.cpp_extension as cpp_ext
+
+    called = {}
+
+    def fake_load(**kw):
+        called.update(kw)
+        return "ok"
+
+    monkeypatch.setattr(cpp_ext, "load", fake_load)
+    missing = tmp_path / "new_dir" / "ext"
+    assert jit.load("ext", ["a.cu"], build_directory=str(missing), verbose=False) == "ok"
+    assert missing.is_dir() and called["build_directory"] == str(missing)
+
+
+def test_all_jit_loaders_route_through_kernels_jit():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2] / "hibana"
+    direct = []
+    for path in sorted(root.rglob("*.py")):
+        if path.relative_to(root) == Path("kernels/jit.py"):
+            continue
+        if "from torch.utils.cpp_extension import load" in path.read_text():
+            direct.append(str(path.relative_to(root)))
+    assert direct == [], f"route torch.utils.cpp_extension.load through hibana.kernels.jit: {direct}"
