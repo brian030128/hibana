@@ -30,7 +30,9 @@ the full layers' in FP8, `throughput` in NVFP4. The SSD tier is off in every pro
 
 Against `exact`, the lossy gate (one GB10) reads one request's decoding at x1.50 [1.43, 1.58] over 28 prompts and
 +0.2 points [-0.3, +0.7] over 4,733 questions at four requests: GSM8K +0.2, HumanEval -2.4 [-5.8, +0.9], MBPP -0.2,
-MGSM +0.4. infer-bench's scored run, prompts included, read x1.47 [1.43, 1.52] and +0.0 points before the last prefill
+MGSM +0.4. On its hard battery MMLU-Pro reads +0.9 [-0.5, +2.4], GPQA Diamond -4.5 [-9.0, -0.1] (198 questions, McNemar p 0.08),
+IFEval -0.6 [-2.9, +1.8] and WMT24++ translation -1.0 [-1.4, -0.6] chrF++, a loss beyond noise: `exact` is the profile for
+translation and for graduate science. infer-bench's scored run, prompts included, read x1.47 [1.43, 1.52] and +0.0 points before the last prefill
 changes, and x1.48 [1.43, 1.54] on questions drawn afterwards. It holds 34.6 GiB beside the K/V where `exact` holds 19.8.
 With the release's weights, head and NVFP4 K/V the other settings read x1.33 in infer-bench.
 
