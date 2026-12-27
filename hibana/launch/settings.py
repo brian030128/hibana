@@ -128,11 +128,11 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
             # with 15 drafts, 232.9 / 223.3 with 7, 223.8 / 218.3 with 5; at 16 284.7 / 280.9, 391.9 / 371.5, 383.5 / 364.1
             p.update(HIBANA_MAX_BATCH="16", HIBANA_SPEC_DEPTHS="8:7,16:7")
         if profile == "fast":
-            # the mixed 3-bit weights and what was measured with them (docs/muse.md#fast): infer-bench core x1.47 `exact`'s
-            # speed at +0.0 points. FP8 K/V: NVFP4's cost these weights 1.2 points of agreement with the BF16 model
+            # the mixed 3-bit weights and what was measured with them (docs/muse.md#fast): infer-bench core x1.35 `exact`'s
+            # speed at -0.1 points. FP8 K/V: NVFP4's cost these weights 1.2 points of agreement with the BF16 model. Drafts
+            # are accepted exactly: 3:2.0 with s 0.5 read x1.49, and cost most of a 1.0 chrF++ loss on WMT24++
             p.update(HIBANA_MUSE_WEIGHTS="w3", HIBANA_MUSE_LM_HEAD="w3", HIBANA_MUSE_DRAFT="w3", HIBANA_MUSE_PREFILL="fp4",
-                     HIBANA_KV_FORMAT="fp8", HIBANA_SPEC_POLICY="budget", HIBANA_SPEC_LOOKUP="47",
-                     HIBANA_ACCEPT_DEFAULT="3:2.0", HIBANA_ACCEPT_SOFT="0.5")
+                     HIBANA_KV_FORMAT="fp8", HIBANA_SPEC_POLICY="budget", HIBANA_SPEC_LOOKUP="47")
         return p
     if target in registry.ENGINES:
         return registry.profile(target, profile, experts=flashnext_experts, tp=tp, proposer=proposer)

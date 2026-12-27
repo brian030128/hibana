@@ -253,8 +253,8 @@ The following table covers the other models.
 
 | Knob | exact | fast (default) | throughput |
 |---|---|---|---|
-| Relaxed acceptance, greedy requests (`HIBANA_ACCEPT_DEFAULT`) | off | top-3 within 2.0 logits; Flash-Next DFlash2 top-2 within 1.0; Qwen4 DFlash2 top-2 within 0.5, its MTP off; Inkling and NemoChonk top-2 within 0.5 | as fast; Qwen4 and Muse Glimmer off |
-| Relaxed acceptance, sampled requests (`HIBANA_ACCEPT_SOFT`, `accept_soft` in the [API](api.md)) | 0 (exact) | Flash-Next, Nemotron and Muse Glimmer s = 0.5; Inkling and NemoChonk 0.25; the 27B 0 (exact) | as fast; Muse Glimmer 0 |
+| Relaxed acceptance, greedy requests (`HIBANA_ACCEPT_DEFAULT`) | off | top-3 within 2.0 logits; Flash-Next DFlash2 top-2 within 1.0; Qwen4 DFlash2 top-2 within 0.5, its MTP off; Inkling and NemoChonk top-2 within 0.5; Muse Glimmer off | as fast; Qwen4 off |
+| Relaxed acceptance, sampled requests (`HIBANA_ACCEPT_SOFT`, `accept_soft` in the [API](api.md)) | 0 (exact) | Flash-Next and Nemotron s = 0.5; Inkling and NemoChonk 0.25; the 27B and Muse Glimmer 0 (exact) | as fast |
 | Gate on sampled relaxed acceptance (`HIBANA_ACCEPT_SOFT_GATE`, K:M: e^s only for drafts in the target's top K within M nats of its top token) | off | Inkling and NemoChonk 3:2.0; else off (every draft) | as fast |
 | Sampled MTP drafts (`HIBANA_MTP_SAMPLE`, [below](#sampled-mtp-drafts)) | NemoChonk on; else off | on where MTP drafts | as fast |
 | Calibrated 3-bit decode copies (`HIBANA_W3_DECODE`; on Flash-Next and Nemotron also the routed experts; Inkling's routed experts, [3-bit checkpoint](inkling.md#3-bit-checkpoint); NemoChonk's calibrated mixers, routed experts and LM head) | off | on | on |
