@@ -12,8 +12,9 @@ hibana chat muse
 
 It serves text only (the checkpoint's vision tower is not loaded) and drafts with Meta's DFlash2 draft. Every profile
 serves the checkpoint's own weights and verifies every draft exactly; `exact` and `fast` decode up to 4 requests
-together, `throughput` up to 16. `exact` keeps all K/V in BF16; `fast` and `throughput` keep the full layers' in NVFP4. There are no 3-bit copies, the SSD tier is off in every profile, and constrained
-output is rejected ([API](api.md#constrained-output)).
+together, `throughput` up to 16. `exact` keeps all K/V in BF16; `fast` and `throughput` keep the full layers' in NVFP4.
+There are no 3-bit copies, the SSD tier is off in every profile, and constrained output is rejected
+([API](api.md#constrained-output)).
 
 ## The model
 
@@ -44,9 +45,10 @@ positions, thirteen times. Hidden size 6,656, SwiGLU width 19,968, 32 query and 
 
 There is no recurrent state (`HIBANA_VERIFY_STATE=snapshots`). The 13 full layers keep every token's K/V in the KV
 pool: in `exact` as BF16 (13,312 bytes a token; `HIBANA_KV_FORMAT=sim-bf16`, a BF16 pool whose writes are not rounded),
-in `fast` and `throughput` as NVFP4 (3,744 bytes). The 39 window layers keep theirs in the sliding pool (`cache/sliding_pool.py`), in
-BF16 whatever `HIBANA_KV_FORMAT` says (`Target.window_kv_bf16`): a running request holds its last window there, a cached
-prefix's snapshot the window before it. `HIBANA_KV_FORMAT=fp8` is accepted but unmeasured.
+in `fast` and `throughput` as NVFP4 (3,744 bytes). The 39 window layers keep theirs in the sliding pool
+(`cache/sliding_pool.py`), in BF16 whatever `HIBANA_KV_FORMAT` says (`Target.window_kv_bf16`): a running request holds
+its last window there, a cached prefix's snapshot the window before it. `HIBANA_KV_FORMAT=fp8` is accepted but
+unmeasured.
 
 ## Arithmetic
 
@@ -68,8 +70,11 @@ agree on the likeliest one):
 | Hibana and itself, embeddings perturbed by 2^-8 | 0.143 | -0.003 | 93.3% |
 | Hibana, NVFP4 and BF16 K/V | 0.160 | +0.007 ± 0.002 | 92.6% |
 
-So the two engines differ by as much as rounding noise at the input moves one of them. The model amplifies such noise;
-no task evaluation has been run on this target.
+So the two engines differ by as much as rounding noise at the input moves one of them; the model amplifies such noise.
+
+Over infer-bench's core preset (770 answers in five tasks: code, MGSM, MMLU-Pro, RULER v2 at 32K, tool calls) `exact` gets
+94.0% right, vLLM on the same checkpoint 93.4% and Meta's unquantized BF16 checkpoint on this engine 93.5%: no
+difference beyond noise (`exact` against vLLM +0.6 points, 95% interval -0.5 to +1.8).
 
 ## The draft
 
@@ -115,16 +120,16 @@ prefills, one run each of 8 prompts a cell (16 at 8 requests, 32 at 16), Hibana 
 
 | Prompt | Requests | Low entropy | Mixed | High entropy | Geometric mean |
 |---|---|---|---|---|---|
-| 8K | 1 | 57.8 / 31.7 | 39.8 / 31.6 | 22.9 / 19.3 | 1.40x |
-| 8K | 4 | 109.9 / 72.4 | 94.3 / 76.2 | 58.6 / 48.7 | 1.31x |
+| 8K | 1 | 54.4 / 31.7 | 38.0 / 31.6 | 23.3 / 19.3 | 1.36x |
+| 8K | 4 | 116.1 / 72.4 | 100.0 / 76.2 | 56.5 / 48.7 | 1.35x |
 | 8K | 8 | 150.0 / 100.0 | 130.4 / 104.4 | 94.7 / 76.9 | 1.32x |
 | 8K | 16 | 167.9 / 118.5 | 166.2 / 117.8 | 125.9 / 87.5 | 1.42x |
-| 32K | 1 | 35.9 / 22.3 | 30.6 / 24.1 | 18.7 / 14.8 | 1.37x |
-| 32K | 4 | 52.6 / 37.5 | 34.5 / 29.3 | 35.6 / 26.3 | 1.31x |
+| 32K | 1 | 32.4 / 22.3 | 32.0 / 24.1 | 19.3 / 14.8 | 1.36x |
+| 32K | 4 | 57.9 / 37.5 | 40.9 / 29.3 | 35.8 / 26.3 | 1.43x |
 
-Hibana ran `fast` up to 4 requests and `throughput` above. vLLM served the same checkpoint, draft and rendered prompts with
+Hibana ran `exact` up to 4 requests and `throughput` above. vLLM served the same checkpoint, draft and rendered prompts with
 BF16 K/V, 15 drafts up to 4 requests and 7 above, its weight-only products on b12x (the kernels it picks by default did not
 load on the tested driver) and its default of 2,048 scheduled tokens a step.
 
-A step prefills one request, so prompts that arrive together finish in turn. The table predates this: with 4 prompts of 7,400
+A step prefills one request, so prompts that arrive together finish in turn. The rows at 8 and 16 requests predate this: with 4 prompts of 7,400
 tokens it brought the mean time to first token from 9.5 to 7.1 s (the first from 6.7 to 3.4 s), with 8 from 17.0 to 13.7 s.
