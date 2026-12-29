@@ -131,5 +131,6 @@ Hibana ran `exact` up to 4 requests and `throughput` above. vLLM served the same
 BF16 K/V, 15 drafts up to 4 requests and 7 above, its weight-only products on b12x (the kernels it picks by default did not
 load on the tested driver) and its default of 2,048 scheduled tokens a step.
 
-A step prefills one request, so prompts that arrive together finish in turn. The rows at 8 and 16 requests predate this: with 4 prompts of 7,400
-tokens it brought the mean time to first token from 9.5 to 7.1 s (the first from 6.7 to 3.4 s), with 8 from 17.0 to 13.7 s.
+A step prefills one request, so prompts that arrive together finish in turn. The rows at 8 and 16 requests predate this:
+with 4 prompts of 7,400 tokens it brought the mean time to first token from 9.5 to 7.1 s (the first from 6.7 to 3.4 s),
+with 8 from 17.0 to 13.7 s.
