@@ -256,7 +256,7 @@ The following table covers the other models.
 | Sampled MTP drafts (`HIBANA_MTP_SAMPLE`, [below](#sampled-mtp-drafts)) | NemoChonk on; else off | on where MTP drafts | as fast |
 | Calibrated 3-bit decode copies (`HIBANA_W3_DECODE`; on Flash-Next and Nemotron also the routed experts; Inkling's routed experts, [3-bit checkpoint](inkling.md#3-bit-checkpoint); NemoChonk's calibrated mixers, routed experts and LM head) | off | on | on |
 | Device-resident acceptance (`HIBANA_DEVICE_ACCEPT`) | off | Flash-Next, Nemotron and NemoChonk | as fast |
-| NVFP4 KV cache (`HIBANA_KV_FORMAT`, [below](#nvfp4-kv)) | FP8 | one Spark: NVFP4 (the 27B and Flash-Next; Nemotron and NemoChonk serve FP8 only); tensor-parallel FP8 (Qwen4 NVFP4 everywhere) | as fast |
+| NVFP4 KV cache (`HIBANA_KV_FORMAT`, [below](#nvfp4-kv)) | FP8; Muse Glimmer BF16 | one Spark: NVFP4 (the 27B, Flash-Next and Muse Glimmer; Nemotron and NemoChonk serve FP8 only); tensor-parallel FP8 (Qwen4 NVFP4 everywhere) | as fast |
 | Budgeted expert selection (`HIBANA_MOE_KEEP`, `HIBANA_MOE_BUDGET`) | off | Flash-Next: keep 4, budget 12:64; Nemotron: keep 12, budget 48:128; Inkling: keep 4, budget 12:48; NemoChonk: keep 6, budget 24:128 | as fast |
 | Optimized QSA prefill kernels (`HIBANA_QSA_PREFILL_BACKEND`) | off (original) | Flash-Next: auto (where eligible: SM121 and SM110, TP=1/2/4, through 32K) | as fast |
 | Requests decoded together (`HIBANA_MAX_BATCH`) | 4; Inkling 32 | Qwen4 8; Inkling 32; else 4 | 27B and NemoChonk 16; Inkling 64; Flash-Next 128 (64 with NVFP4 experts) |

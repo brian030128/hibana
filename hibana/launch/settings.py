@@ -119,9 +119,10 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
     if target == "muse":
         if profile not in PROFILE_NAMES:
             raise ValueError(f"unknown serving profile {profile!r} (choose from {', '.join(PROFILE_NAMES)})")
-        # every profile verifies exactly on the checkpoint's weights; the full layers' K/V in NVFP4, as it was trained
+        # every profile verifies exactly on the checkpoint's weights. The full layers' K/V: unrounded BF16 in `exact`, as
+        # engines serve this checkpoint by default; NVFP4, which it was trained for, in the others
         p = {"HIBANA_W3_DECODE": "0", "HIBANA_ACCEPT_DEFAULT": "off", "HIBANA_ACCEPT_SOFT": "0", "HIBANA_DEVICE_ACCEPT": "0",
-             "HIBANA_MAX_BATCH": "4", "HIBANA_SSD": "0", "HIBANA_KV_FORMAT": "nvfp4"}
+             "HIBANA_MAX_BATCH": "4", "HIBANA_SSD": "0", "HIBANA_KV_FORMAT": "sim-bf16" if profile == "exact" else "nvfp4"}
         if profile == "throughput":
             # past 128 verify rows the products are bound by compute: greedy / T 1.0 tok/s at 8 requests 228.6 / 220.2
             # with 15 drafts, 232.9 / 223.3 with 7, 223.8 / 218.3 with 5; at 16 284.7 / 280.9, 391.9 / 371.5, 383.5 / 364.1
@@ -758,7 +759,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
         _check(spec == 0 or (proposer == "dflash2" and 1 <= spec <= 15), "Muse Glimmer drafts with DFlash2 (HIBANA_SPEC 1..15), or HIBANA_SPEC=0")
         _check(values.get("HIBANA_VERIFY_STATE", "snapshots") == "snapshots", "Muse Glimmer verifies with HIBANA_VERIFY_STATE=snapshots (it has no recurrent state to reconstruct)")
         _check(precision == "bf16", "Muse Glimmer's drafter serves its published NVFP4 weights with BF16 activations (HIBANA_DRAFT_PRECISION=bf16)")
-        _check(kv_format in ("nvfp4", "fp8", "sim-bf16"), "Muse Glimmer supports NVFP4 or FP8 KV in its full layers, or sim-bf16 for parity")
+        _check(kv_format in ("nvfp4", "fp8", "sim-bf16"), "Muse Glimmer supports NVFP4, FP8 or BF16 (sim-bf16) KV in its full layers")
         _check(values.get("HIBANA_W3_DECODE", "0") == "0", "Muse Glimmer has no 3-bit copies (HIBANA_W3_DECODE=0)")
         _check(tp == 1, "Muse Glimmer serves on one Spark")
     _check(proposer in ("mtp", "dflash2", "dspark"), f"HIBANA_PROPOSER must be mtp, dflash2 or dspark (got {proposer!r})")

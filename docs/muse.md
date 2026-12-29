@@ -12,7 +12,7 @@ hibana chat muse
 
 It serves text only (the checkpoint's vision tower is not loaded) and drafts with Meta's DFlash2 draft. Every profile
 serves the checkpoint's own weights and verifies every draft exactly; `exact` and `fast` decode up to 4 requests
-together, `throughput` up to 16. There are no 3-bit copies, the SSD tier is off in every profile, and constrained
+together, `throughput` up to 16. `exact` keeps all K/V in BF16; `fast` and `throughput` keep the full layers' in NVFP4. There are no 3-bit copies, the SSD tier is off in every profile, and constrained
 output is rejected ([API](api.md#constrained-output)).
 
 ## The model
@@ -25,8 +25,8 @@ positions, thirteen times. Hidden size 6,656, SwiGLU width 19,968, 32 query and 
 - **Attention.** The scores are scaled by 3.87 / sqrt(128), and a sigmoid gate multiplies the output.
 - **Logits** are multiplied by 0.196 and softcapped at 20.
 - **Formats.** Meta trained the checkpoint for its formats: the FFN is NVFP4 in weights and activations; the attention
-  projections, the embedding and the head are NVFP4 weights under BF16 activations; the full layers' K/V is NVFP4 and the
-  window layers' BF16. A decode token reads 14.9 GB of weights.
+  projections, the embedding and the head are NVFP4 weights under BF16 activations; the full layers' K/V was trained in
+  NVFP4 and the window layers' in BF16. A decode token reads 14.9 GB of weights.
 
 ## Package
 
@@ -43,9 +43,10 @@ positions, thirteen times. Hidden size 6,656, SwiGLU width 19,968, 32 query and 
 ## State
 
 There is no recurrent state (`HIBANA_VERIFY_STATE=snapshots`). The 13 full layers keep every token's K/V in the KV
-pool, as NVFP4 (3,744 bytes a token). The 39 window layers keep theirs in the sliding pool (`cache/sliding_pool.py`), in
+pool: in `exact` as BF16 (13,312 bytes a token; `HIBANA_KV_FORMAT=sim-bf16`, a BF16 pool whose writes are not rounded),
+in `fast` and `throughput` as NVFP4 (3,744 bytes). The 39 window layers keep theirs in the sliding pool (`cache/sliding_pool.py`), in
 BF16 whatever `HIBANA_KV_FORMAT` says (`Target.window_kv_bf16`): a running request holds its last window there, a cached
-prefix's snapshot the window before it. `HIBANA_KV_FORMAT=fp8` is accepted but unmeasured; `sim-bf16` is for parity.
+prefix's snapshot the window before it. `HIBANA_KV_FORMAT=fp8` is accepted but unmeasured.
 
 ## Arithmetic
 

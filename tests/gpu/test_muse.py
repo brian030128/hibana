@@ -15,8 +15,8 @@ PROMPTS = ["Write a Python function that returns the n-th Fibonacci number itera
            "Name three rivers in Africa."]
 
 
-@pytest.fixture(scope="module")
-def runtime():
+@pytest.fixture(scope="module", params=("sim-bf16", "nvfp4"))  # the full layers' K/V: `exact`'s, the other profiles'
+def runtime(request):
     from hibana.cache.spec_budget import SpecConfig
     from hibana.engine import config
     from hibana.engine.executor import Executor
@@ -27,7 +27,7 @@ def runtime():
         pytest.skip(str(exc))
     gc.collect()
     torch.cuda.empty_cache()
-    with config.using(config.current().replace(target="muse", w3_decode=False, w3_checkpoint=None, kv_format="nvfp4")):
+    with config.using(config.current().replace(target="muse", w3_decode=False, w3_checkpoint=None, kv_format=request.param)):
         model = load_model(MUSE, snap, log=None)
         ex = Executor(model, max_batch=4, max_context=16384, spec_config=SpecConfig("dflash2", 15))
         ex.capture_graphs(log=None)
