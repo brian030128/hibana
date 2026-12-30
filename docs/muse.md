@@ -28,16 +28,17 @@ the full layers' in FP8, `throughput` in NVFP4. The SSD tier is off in every pro
 | `HIBANA_SPEC_POLICY`, `HIBANA_SPEC_LOOKUP` | `budget`, `47` | rows by their worth, and [copied drafts](#the-draft) |
 
 Drafts are accepted exactly, so what `fast` changes in the answers comes from the weights, the head and the K/V. Against
-`exact`, infer-bench's scored run (770 answers, prompts included) reads x1.35 [1.31, 1.40] and -0.1 points [-1.1, +0.8].
-The lossy gate (one GB10) reads one request's decoding at x1.25 [1.21, 1.29] over 28 prompts, and +0.0 points [-0.5, +0.5]
-over 4,733 questions at four requests: GSM8K -0.7 [-1.3, -0.0] (McNemar p 0.06), HumanEval -1.8 [-5.0, +1.3], MBPP +1.2
-[-1.2, +3.6], MGSM +0.2 [-0.4, +0.8]. On its hard battery MMLU-Pro reads +1.1 [-0.3, +2.6], GPQA Diamond -0.5 [-5.0, +4.0]
-(198 questions), IFEval -1.3 [-3.7, +1.1] and WMT24++ translation -0.1 [-0.4, +0.2] chrF++. `fast` holds 34.6 GiB beside
-the K/V where `exact` holds 19.8.
+`exact`, infer-bench's scored run (770 answers, prompts included) reads x1.31 [1.26, 1.35] and -0.6 points [-1.7, +0.4].
+The lossy gate (one GB10), run while `exact` kept NVFP4 K/V, reads one request's decoding at x1.25 [1.21, 1.29] over 28
+prompts, and +0.0 points [-0.5, +0.5] over 4,733 questions at four requests: GSM8K -0.7 [-1.3, -0.0] (McNemar p 0.06),
+HumanEval -1.8 [-5.0, +1.3], MBPP +1.2 [-1.2, +3.6], MGSM +0.2 [-0.4, +0.8]. On its hard battery MMLU-Pro reads +1.1
+[-0.3, +2.6], GPQA Diamond -0.5 [-5.0, +4.0] (198 questions), IFEval -1.3 [-3.7, +1.1] and WMT24++ translation -0.1
+[-0.4, +0.2] chrF++. `fast` holds 34.6 GiB beside the K/V where `exact` holds 19.8.
 
-[Relaxed acceptance](operations.md#settings) stays off: `HIBANA_ACCEPT_DEFAULT=3:2.0` with `HIBANA_ACCEPT_SOFT=0.5` reads
-x1.49 in infer-bench, but -1.0 [-1.4, -0.6] chrF++ on WMT24++ and -4.5 points [-9.0, -0.1] on GPQA Diamond; 2:1.0 with
-0.25 is only x1.03 [1.00, 1.06] as fast as exact acceptance, at -0.5 [-0.9, -0.1] chrF++.
+[Relaxed acceptance](operations.md#settings) stays off: `HIBANA_ACCEPT_DEFAULT=3:2.0` with `HIBANA_ACCEPT_SOFT=0.5`
+reads x1.49 in infer-bench against that earlier `exact`, but -1.0 [-1.4, -0.6] chrF++ on WMT24++ and -4.5 points [-9.0,
+-0.1] on GPQA Diamond; 2:1.0 with 0.25 is only x1.03 [1.00, 1.06] as fast as exact acceptance, at -0.5 [-0.9, -0.1]
+chrF++.
 
 ## The model
 
