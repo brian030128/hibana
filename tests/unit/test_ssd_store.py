@@ -398,3 +398,17 @@ def test_nemochonk_store_identity_keeps_exact_and_fast_apart(tmp_path):
     key = lambda cfg: json.dumps(model.arithmetic_identity(cfg), sort_keys=True)
     assert key(exact) != key(fast) and key(exact) != key(exact.replace(nemochonk_trunk="bf16"))
     assert key(exact) != key(exact.replace(nemochonk_trunk="fp8")) and key(fast) != key(fast.replace(moe_keep=0))
+
+
+def test_muse_store_identity_keeps_weights_and_prefill_formats_apart(tmp_path):
+    """`fast`'s K/V comes from the mixed weights and its prefill format, which no other identity field names."""
+    from hibana.engine.config import EngineConfig
+    from hibana.model.muse import model
+    (tmp_path / "a.safetensors").write_bytes(b"x")
+    release = EngineConfig.from_env({})
+    mixed = release.replace(muse_weights=str(tmp_path), muse_prefill="fp4")
+    key = lambda cfg: json.dumps(model.arithmetic_identity(cfg), sort_keys=True)
+    before = key(mixed)
+    assert len({key(release), before, key(mixed.replace(muse_prefill="fp8"))}) == 3
+    (tmp_path / "a.safetensors").write_bytes(b"another set")
+    assert key(mixed) != before

@@ -71,12 +71,13 @@ def test_packed_linear_matches_the_dequantized_product(rows, n):
     assert torch.equal(out[-1:], lin(x[-1:]))  # a row's bits do not depend on its company
 
 
-def test_short_head_scores_its_shortlist_with_the_bf16_rows():
+@pytest.mark.parametrize("rows", [17, 160])  # past 128 the 3-bit copy reads them in parts
+def test_short_head_scores_its_shortlist_with_the_bf16_rows(rows):
     """Vocabularies are not a multiple of the 3-bit kernel's 128 rows: a padded row must never be a candidate."""
     from hibana.model.muse.mixed import ShortHead
     gen = torch.Generator(device="cuda").manual_seed(0)
     weight = torch.randn(1000, 6656, generator=gen, device="cuda").bfloat16()
-    x = (weight[torch.arange(0, 1000, 59)].float() + torch.randn(17, 6656, generator=gen, device="cuda")).bfloat16()
+    x = (weight[torch.arange(rows) * 59 % 1000].float() + torch.randn(rows, 6656, generator=gen, device="cuda")).bfloat16()
     want = (x.double() @ weight.double().T).float().bfloat16()
     head = ShortHead(weight)
     logits, (values, ids) = head(x), head.topk(x, 8)

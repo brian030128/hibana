@@ -83,6 +83,8 @@ class ThreeBit:
             x, scale = w3.quant_groups(x)
         if x.shape[0] <= w3.MAX_ROWS:
             return w3.w3_linear(x, self.weight, scale)
+        if self.out_features % 256:  # the prefill kernel takes columns in 256s (not the head's, nor all of the draft's)
+            return torch.cat([w3.w3_linear(a, self.weight, b) for a, b in zip(x.split(w3.MAX_ROWS), scale.split(w3.MAX_ROWS))])
         return w3.w3_prefill(x, self.weight, scale)
 
 

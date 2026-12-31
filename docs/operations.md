@@ -266,7 +266,7 @@ The following table covers the other models.
 | NVFP4 KV cache (`HIBANA_KV_FORMAT`, [below](#nvfp4-kv)) | FP8; Muse Glimmer BF16 | one Spark: NVFP4 (the 27B and Flash-Next; Nemotron and NemoChonk serve FP8 only; Muse Glimmer FP8); tensor-parallel FP8 (Qwen4 NVFP4 everywhere) | as fast; Muse Glimmer NVFP4 |
 | Budgeted expert selection (`HIBANA_MOE_KEEP`, `HIBANA_MOE_BUDGET`) | off | Flash-Next: keep 4, budget 12:64; Nemotron: keep 12, budget 48:128; Inkling: keep 4, budget 12:48; NemoChonk: keep 6, budget 24:128 | as fast |
 | Optimized QSA prefill kernels (`HIBANA_QSA_PREFILL_BACKEND`) | off (original) | Flash-Next: auto (where eligible: SM121 and SM110, TP=1/2/4, through 32K) | as fast |
-| Requests decoded together (`HIBANA_MAX_BATCH`) | 4; Inkling 32 | Qwen4 8; Inkling 32; else 4 | 27B and NemoChonk 16; Inkling 64; Flash-Next 128 (64 with NVFP4 experts) |
+| Requests decoded together (`HIBANA_MAX_BATCH`) | 4; Inkling 32 | Qwen4 8; Muse Glimmer 16; Inkling 32; else 4 | 27B and NemoChonk 16; Inkling 64; Flash-Next 128 (64 with NVFP4 experts) |
 | Reduced recurrent state (`HIBANA_SSM_STATE`) | off (FP32) | Nemotron: FP16 with stochastic rounding; else FP32 | 8-bit GDN state; Nemotron FP16 with stochastic rounding; NemoChonk FP32 |
 
 Relaxed acceptance for greedy requests accepts a drafted token the target ranks within its top-k and within a logit
@@ -372,7 +372,8 @@ KV (Flash-Next's, half as wide, half that). The pools take what is available at 
 allocations counted after them ([memory_plan.md](memory_plan.md)). No host-memory tier sits below them: on unified
 memory it would hold the same prefixes in the same DRAM.
 
-**SSD tier.** On in every profile (`HIBANA_SSD=0` turns it off), it is the only tier below the GPU pools: an
+**SSD tier.** On in every profile, but for Muse Glimmer in `fast` only (`HIBANA_SSD=0` turns it off), it is the only
+tier below the GPU pools: an
 evicted prefix of 4,096 tokens or more goes to `$HIBANA_RESULTS/ssd/<target>` (`HIBANA_SSD_DIR` moves it, e.g. to
 another drive; capacity `HIBANA_SSD_GIB`, default 200, capped at startup to stay out of a reserve of the drive's free
 space, or off when that leaves no room) instead of being dropped, and its next request reads it back instead of

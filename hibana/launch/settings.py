@@ -133,6 +133,9 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
             # model. Drafts are accepted exactly: 3:2.0 with s 0.5 cost most of a 1.0 chrF++ loss on WMT24++
             p.update(HIBANA_MUSE_WEIGHTS="w3", HIBANA_MUSE_LM_HEAD="w3", HIBANA_MUSE_DRAFT="w3", HIBANA_MUSE_PREFILL="fp4",
                      HIBANA_KV_FORMAT="fp8", HIBANA_SPEC_POLICY="budget", HIBANA_SPEC_LOOKUP="47", HIBANA_SPEC_TREE="32")
+            # up to 16 requests: at 8 / 16 clients 375 / 468 tok/s on MGSM, where a cap of 4 holds 253 / 252 and queues the rest;
+            # and the SSD tier: a 30K prefix answers 0.3 s after a restart, prefilled again 7.5 s
+            p.update(HIBANA_MAX_BATCH="16", HIBANA_SSD="1")
         return p
     if target in registry.ENGINES:
         return registry.profile(target, profile, experts=flashnext_experts, tp=tp, proposer=proposer)
