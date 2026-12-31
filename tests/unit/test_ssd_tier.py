@@ -1656,6 +1656,38 @@ def test_a_short_turn_writes_only_its_new_window_objects(tmp_path, monkeypatch):
     assert same(window_bytes(cache, kv, sp, IDS), first)
 
 
+@pytest.mark.parametrize("more, branch", [(64, False), (66, True)])
+def test_a_resume_point_whose_one_new_window_object_ends_on_a_block_boundary_writes_it(tmp_path, monkeypatch, more, branch):
+    """The first resume point's window objects run to 704; the next one needs only the object ending on the block
+    boundary 768, where its node starts (the turn ends there, or another sequence branches there). Its key has no
+    tokens past the block, and a restart finds it by that key."""
+    cache, tier, kv, sp = window_engine(tmp_path)
+    written = []
+    submit = tier._submit
+    monkeypatch.setattr(tier, "_submit", lambda kind, key, *a, **k: (written.append((kind, a[1] + len(a[2]))), submit(kind, key, *a, **k))[1])
+    ids = list(range(1000, 1000 + 2 * BLOCK + 3 * 64))
+    window_release(cache, tier, kv, sp, ids, seed=11)
+    settle(cache, tier)
+    assert sorted(e for k, e in written if k == "win") == [576, 640, 704]
+    written.clear()
+    seq, second = window_turn(cache, tier, kv, sp, ids, list(range(9000, 9000 + more)), seed=12)
+    if branch:  # another sequence departs on the boundary: the turn's own node now starts at 768
+        cache.insert(seq[:3 * BLOCK] + [4242], torch.cat([cache.path_pages(cache.node_at(seq))[:3 * BLOCK], kv.alloc(1)]), [])
+        assert len(cache.node_at(seq).key) == more - 64
+    settle(cache, tier)
+    assert [e for k, e in written if k == "win"] == [3 * BLOCK]  # [568, 768) or [570, 770): 640 and 704 are stored
+    evict_all(cache, kv)
+    settle(cache, tier)
+    assert tier.restore(cache, seq + [7]) == len(seq)
+    window_check(cache, kv)
+    assert same(window_bytes(cache, kv, sp, seq), second)
+    cache2, tier2, kv2, sp2 = window_engine(tmp_path)  # a restart lists the turn only if it finds the object by its key
+    assert tier2.rebuild(cache2) == 2
+    assert tier2.restore(cache2, seq + [7]) == len(seq)
+    window_check(cache2, kv2)
+    assert same(window_bytes(cache2, kv2, sp2, seq), second)
+
+
 def test_a_restart_lists_a_tail_only_with_its_window_objects(tmp_path):
     cache, tier, kv, sp = window_engine(tmp_path)
     before = window_release(cache, tier, kv, sp, IDS, seed=9)

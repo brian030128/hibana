@@ -897,9 +897,10 @@ class SsdTier:
 
     def _window_keys(self, leaf: Node, ends: list[int]) -> list[tuple[int, int, bytes, list[int], bytes]]:
         """(end, start, parent hash, tokens, key) of the window objects ending at `ends` on leaf's path (in L1): keyed
-        like a tail, by the last whole block's hash and the tokens since it."""
+        like a tail, by the last whole block's hash and the tokens since it. A lone object ending on a block boundary
+        has none past its block: no span to read (`_span` of an empty range finds no node where one starts there)."""
         lo = ends[0] // self.block * self.block
-        tokens = self._span(leaf, lo, ends[-1])[0]
+        tokens = self._span(leaf, lo, ends[-1])[0] if ends[-1] > lo else []
         out = []
         for e in ends:
             whole = e // self.block * self.block
