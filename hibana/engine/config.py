@@ -140,6 +140,7 @@ class EngineConfig:
     flashnext_experts: str = "w3"             # HIBANA_FLASHNEXT_EXPERTS: w3 (the W3 checkpoint's 3-bit routed experts when it carries them) | nvfp4
     nemochonk_lm_head: str = "bf16"           # HIBANA_NEMOCHONK_LM_HEAD: bf16 (exact FP32 logits) | fp8 (MXFP8) | w3 (MXFP8 prefill + 3-bit decode)
     nemochonk_trunk: str = "nf12"             # HIBANA_NEMOCHONK_TRUNK: nf12 (lossless 12-bit GDP decode/verify) | fp8 | bf16
+    w3_read_ahead_gib: float = 6.0            # HIBANA_W3_READ_AHEAD_GIB: NemoChonk's 3-bit copies are read and checked on the read pool from the start of the load, in attach order, at most this many GiB ahead of the attach (0: each read when attached)
     vision: bool = False                      # HIBANA_VISION: load the checkpoint's vision encoder for image input
     vision_max_pixels: int = 16_777_216       # HIBANA_VISION_MAX_PIXELS: the Qwen targets' resize cap per image (16,384 tokens)
     # --- speculation
@@ -201,6 +202,8 @@ class EngineConfig:
             raise ValueError(f"HIBANA_NEMOCHONK_LM_HEAD must be bf16, fp8 or w3; got {self.nemochonk_lm_head!r}")
         if self.nemochonk_trunk not in ("bf16", "nf12", "fp8"):
             raise ValueError(f"HIBANA_NEMOCHONK_TRUNK must be bf16, nf12 or fp8; got {self.nemochonk_trunk!r}")
+        if not math.isfinite(self.w3_read_ahead_gib) or self.w3_read_ahead_gib < 0:
+            raise ValueError(f"HIBANA_W3_READ_AHEAD_GIB={self.w3_read_ahead_gib}: a finite number of GiB >= 0 (0: off)")
         if self.qsa_prefill_backend not in ("original", "auto", "optimized"):
             raise ValueError("HIBANA_QSA_PREFILL_BACKEND must be original, auto, or optimized; "
                              f"got {self.qsa_prefill_backend!r}")
@@ -256,6 +259,7 @@ class EngineConfig:
             flashnext_experts=_str(e, "HIBANA_FLASHNEXT_EXPERTS", "w3"),
             nemochonk_lm_head=_str(e, "HIBANA_NEMOCHONK_LM_HEAD", "bf16"),
             nemochonk_trunk=_str(e, "HIBANA_NEMOCHONK_TRUNK", "nf12"),
+            w3_read_ahead_gib=float(_str(e, "HIBANA_W3_READ_AHEAD_GIB") or 6.0),
             vision=_flag(e, "HIBANA_VISION"),
             vision_max_pixels=_positive(e, "HIBANA_VISION_MAX_PIXELS", 16_777_216),
             spec=_str(e, "HIBANA_SPEC"),

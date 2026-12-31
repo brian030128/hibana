@@ -56,6 +56,8 @@ def save_weight(path: Path, weight) -> dict:
 
 
 class CalibratedWeights:
+    window: files.Window | None = None  # the open read-ahead (`read_ahead`)
+
     def __init__(self, directory: str | Path, revision: str = MODEL_REVISION):
         """Calibrated copies for the target at `revision` (the 27B's by default; Flash-Next passes its own)."""
         self.directory = Path(directory)
@@ -73,6 +75,24 @@ class CalibratedWeights:
         """Start reading (and checking) the files of `names` on the read pool (`weights/files.py`)."""
         for path, digest in self.paths(names):
             files.ahead(path, digest)
+
+    def read_ahead(self, names, cap: int) -> files.Window:
+        """Read (and check) the files of `names` on the read pool in that order, the order the loads will take them in,
+        at most `cap` bytes ahead (`files.Window`); the loads take them from it until `end_read_ahead`."""
+        names = list(names)
+        if any(Path(self.weights[name]["file"]).name != self.weights[name]["file"] for name in names):
+            raise ValueError("calibrated W3 files must be directly inside the checkpoint")
+        self.end_read_ahead()
+        self.window = files.Window(self.paths(names), cap)
+        self.window.fill()
+        return self.window
+
+    def end_read_ahead(self) -> files.Window | None:
+        """Close the read-ahead (its reads nothing took are forgotten); the window, for its counts."""
+        window, self.window = self.window, None
+        if window is not None:
+            window.close()
+        return window
 
     @staticmethod
     def expert_names(layer: int) -> list[str]:
@@ -141,8 +161,10 @@ class CalibratedWeights:
         filename = entry["file"]
         if Path(filename).name != filename:
             raise ValueError("calibrated W3 files must be directly inside the checkpoint")
-        # Read once, checked against the manifest's checksum as it is read (`weights/files.py`).
-        data = files.take(self.directory / filename, entry["sha256"])
+        # Read once, checked against the manifest's checksum as it is read (`weights/files.py`); from the read-ahead
+        # when one is open.
+        take = files.take if self.window is None else self.window.take
+        data = take(self.directory / filename, entry["sha256"])
         raw = files.as_tensor(data)
         tensors = {key: files.tensor(raw, value) for key, value in files.layout(data).items()}
         expected = {"planes": ((n // 32, k // 128, 3, 32, 4), torch.uint32),

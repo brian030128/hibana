@@ -1,9 +1,13 @@
-"""CPU-safe contracts, config/preflight, shard streaming and MoE budget guards for NemoChonk."""
+"""CPU-safe contracts, config/preflight, shard streaming, the 3-bit copies' read-ahead and MoE budget guards for
+NemoChonk."""
 from __future__ import annotations
 
+import hashlib
 import json
+import types
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -13,14 +17,17 @@ from safetensors.torch import save_file
 from hibana.engine import config as engine_config
 from hibana.engine.config import EngineConfig
 from hibana.engine.context import ForwardContext
+from hibana.kernels import w3
 from hibana.launch import preflight, settings as launch
 from hibana.model.nemochonk import config as nc_cfg, moe as moe_mod
+from hibana.model.nemochonk.attention import NemoChonkAttention
 from hibana.model.nemochonk.gdp import NemoChonkGdp
-from hibana.model.nemochonk.model import NemoChonk
+from hibana.model.nemochonk.model import NemoChonk, load_nemochonk, w3_read_order
 from hibana.model.nemochonk.moe import NemoChonkShortcutMoe
 from hibana.model.nemochonk.wide_residual import rms_norm
 from hibana.target import NEMOCHONK
-from hibana.weights import mistral as mistral_weights
+from hibana.weights import files, mistral as mistral_weights, w3_checkpoint
+from hibana.weights.w3_checkpoint import CalibratedWeights
 
 
 def _synthetic_params() -> dict:
@@ -238,3 +245,174 @@ def test_load_nemochonk_fails_fast_with_download_hint_without_3bit_checkpoint(tm
     with engine_config.using(replace(engine_config.current(), w3_decode=True, w3_checkpoint=str(empty))):
         with pytest.raises(FileNotFoundError, match="hibana fetch nemochonk --w3-only"):
             load_nemochonk(tmp_path / "nonexistent-snapshot", device="cpu")
+
+
+# --- the 3-bit copies read ahead (HIBANA_W3_READ_AHEAD_GIB): the real attach_calibrated on a stand-in model
+
+_PATTERN = SimpleNamespace(  # a small NemoChonk: GDP and Sparse MQA mixers; MoE, dense and no FFN
+    num_layers=5, layer_types=["linear_attention", "full_attention", "linear_attention", "full_attention", "linear_attention"],
+    ffn_layer_types=["moe", "moe", "none", "dense", "moe"])
+_H, _OUT, _E, _I, _L, _V = 128, 128, 2, 128, 128, 256  # hidden, GDP output, experts, expert hidden, latent, vocab
+
+
+def _stand_in(target=_PATTERN):
+    """What `NemoChonk.attach_calibrated` reads of a model, in `target`'s layer pattern."""
+    layers = []
+    for i in range(target.num_layers):
+        if target.layer_types[i] == "linear_attention":
+            m = NemoChonkGdp.__new__(NemoChonkGdp)
+            m.conv_dim, m.output_dim, m.hidden_size = 3 * _H - _OUT, _OUT, _H
+            m.qkvz_w3 = m.out_w3 = m.qkvz_nf12 = m.out_nf12 = None
+        else:
+            m = NemoChonkAttention.__new__(NemoChonkAttention)
+            m.wqkv = SimpleNamespace(out_features=2 * _H, in_features=_H, w3=None)
+            m.wo = SimpleNamespace(out_features=_H, in_features=_H, w3=None)
+        moe = (SimpleNamespace(num_experts=_E, moe_intermediate_size=_I, latent_size=_L)
+               if target.ffn_layer_types[i] == "moe" else None)
+        layers.append(SimpleNamespace(mixer=m, shortcut_moe=moe))
+    model = SimpleNamespace(layers=layers, device=torch.device("cpu"), target=target, vocab_size=_V, hidden_size=_H,
+                            lm_head_w3=None, lm_head=None, w3_identity=None)
+    model._attach_calibrated = types.MethodType(NemoChonk._attach_calibrated, model)
+    return model
+
+
+def _w3_shapes(target=_PATTERN) -> dict[str, tuple[int, int]]:
+    """Every copy the stand-in reads, by name: (out_features, in_features); and one it never reads."""
+    out = {"output": (_V, _H), "layers.99.experts.w1": (_E * _I, _L)}
+    for i in range(target.num_layers):
+        if target.layer_types[i] == "linear_attention":
+            out[f"layers.{i}.mixer.qkvz"], out[f"layers.{i}.mixer.out"] = (3 * _H, _H), (_H, _OUT)
+        else:
+            out[f"layers.{i}.mixer.wqkv"], out[f"layers.{i}.mixer.wo"] = (2 * _H, _H), (_H, _H)
+        if target.ffn_layer_types[i] == "moe":
+            out[f"layers.{i}.experts.w1"], out[f"layers.{i}.experts.w2"] = (_E * _I, _L), (_E * _L, _I)
+    return out
+
+
+def _write_w3(directory: Path, weights: dict[str, tuple[int, int]], revision: str = "r") -> None:
+    """A calibrated 3-bit checkpoint as `CalibratedWeights` reads it: manifest.json and one file a weight of random
+    planes, scales and row scales."""
+    directory.mkdir(parents=True, exist_ok=True)
+    g = torch.Generator().manual_seed(0)
+    entries = {}
+    for name, (n, k) in weights.items():
+        path = directory / f"{name}.safetensors"
+        save_file({"planes": torch.randint(0, 256, (n // 32 * (k // 128) * 3 * 32 * 4 * 4,), dtype=torch.uint8, generator=g)
+                   .view(torch.uint32).reshape(n // 32, k // 128, 3, 32, 4),
+                   "scales": torch.randint(0, 256, (n // 32, k // 128, 4, 32), dtype=torch.uint8, generator=g),
+                   "row_scale": torch.rand(n, generator=g)}, str(path))
+        entries[name] = {"file": path.name, "sha256": w3_checkpoint.sha256(path), "out_features": n, "in_features": k,
+                         "codebook": "lloyd"}
+    (directory / "manifest.json").write_text(json.dumps({"format": w3_checkpoint.FORMAT_VERSION, "target_revision": revision,
+                                                         "weights": entries}))
+
+
+def _attached_bytes(model) -> dict[str, str]:
+    """SHA-256 of every attached tensor's bytes, by where it sits."""
+    out = {}
+    def put(key, t):
+        out[key] = hashlib.sha256(t.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
+    matrices = [("output", model.lm_head_w3)]
+    for i, blk in enumerate(model.layers):
+        m = blk.mixer
+        matrices += [(f"{i}.qkvz", getattr(m, "qkvz_w3", None)), (f"{i}.out", getattr(m, "out_w3", None)),
+                     (f"{i}.wqkv", getattr(getattr(m, "wqkv", None), "w3", None)),
+                     (f"{i}.wo", getattr(getattr(m, "wo", None), "w3", None))]
+        if blk.shortcut_moe is not None and getattr(blk.shortcut_moe, "experts_w3", None) is not None:
+            for part in ("planes13", "scales13", "row13", "planes2", "scales2", "row2"):
+                put(f"{i}.experts.{part}", getattr(blk.shortcut_moe.experts_w3, part))
+    for key, weight in matrices:
+        for part in ("planes", "scales", "row_scale") if weight is not None else ():
+            put(f"{key}.{part}", getattr(weight, part))
+    return out
+
+
+class _RecordedCopies:
+    """Stands in for `CalibratedWeights`: records the order the attach reads its copies in."""
+    window = None
+
+    def __init__(self, weights):
+        self.weights, self.calls, self.identity, self.directory = weights, [], "id", Path("/nowhere")
+
+    def matrix(self, name, out_features, in_features, device):
+        self.calls.append(name)
+        return w3.W3Weight(torch.zeros(out_features // 32, in_features // 128, 3, 32, 4, dtype=torch.uint32),
+                           torch.zeros(out_features // 32, in_features // 128, 4, 32, dtype=torch.uint8),
+                           torch.zeros(out_features), out_features, in_features, w3.CODEBOOKS["lloyd"], 0)
+
+    def expert_luts(self, name, experts, device, base=0):
+        return None, None
+
+    def end_read_ahead(self):
+        return None
+
+
+@pytest.mark.parametrize("include_lm_head", [False, True])
+def test_w3_read_order_is_the_order_nemochonk_attaches_in(monkeypatch, include_lm_head):
+    monkeypatch.setattr(w3, "_module", lambda: None)  # the CUDA extension the attach loads at its end
+    for target in (_PATTERN, NEMOCHONK):  # and NemoChonk's own 40 blocks
+        names = _w3_shapes(target)
+        copies = _RecordedCopies(names)
+        with engine_config.using(EngineConfig(w3_read_ahead_gib=0.0)):
+            NemoChonk.attach_calibrated(_stand_in(target), copies, log=None, include_lm_head=include_lm_head)
+        assert copies.calls == w3_read_order(target, names, include_lm_head)
+        assert "layers.99.experts.w1" not in copies.calls and ("output" in copies.calls) == include_lm_head
+
+
+def test_w3_read_ahead_attaches_the_same_bytes_under_its_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(w3, "_module", lambda: None)
+    _write_w3(tmp_path / "w3", _w3_shapes())
+    sizes = [p.stat().st_size for p in (tmp_path / "w3").glob("*.safetensors")]
+    cap = 2 * max(sizes)  # under the files' total: the window has to move
+    assert cap < sum(sizes)
+    counted, real_take = [], files.Window.take
+    def take(window, path, sha256=None):
+        counted.append(window.bytes)
+        return real_take(window, path, sha256)
+    monkeypatch.setattr(files.Window, "take", take)
+    attached, lines = {}, []
+    for gib in (0.0, cap / 2**30):
+        with engine_config.using(EngineConfig(w3_read_ahead_gib=gib)):
+            model, copies = _stand_in(), CalibratedWeights(tmp_path / "w3", revision="r")
+            NemoChonk.attach_calibrated(model, copies, log=lines.append, include_lm_head=True)
+        attached[gib] = _attached_bytes(model)
+        assert copies.window is None and files._pending == {}
+    assert len(counted) == 17 and max(counted) <= cap  # with the cap on, every file the attach reads came through the window
+    assert attached[0.0] == attached[cap / 2**30] and len(attached[0.0]) == 11 * 3 + 3 * 6  # 11 matrices, 3 MoE layers
+    assert any(line.startswith("  w3: ") and "files read ahead" in line for line in lines)
+
+
+def test_a_w3_checksum_mismatch_fails_the_attach_and_forgets_the_reads_ahead(tmp_path, monkeypatch):
+    monkeypatch.setattr(w3, "_module", lambda: None)
+    _write_w3(tmp_path / "w3", _w3_shapes())
+    victim = tmp_path / "w3" / "layers.1.experts.w1.safetensors"
+    data = bytearray(victim.read_bytes())
+    data[-1] ^= 0xFF  # one bit of the last row scale
+    victim.write_bytes(bytes(data))
+    with engine_config.using(EngineConfig(w3_read_ahead_gib=1.0)):
+        copies = CalibratedWeights(tmp_path / "w3", revision="r")
+        with pytest.raises(ValueError, match="checksum mismatch.*layers.1.experts.w1"):
+            NemoChonk.attach_calibrated(_stand_in(), copies, log=None, include_lm_head=True)
+    assert copies.window is None and files._pending == {}
+
+
+def test_a_failed_nemochonk_load_forgets_the_w3_reads_it_started(tmp_path, monkeypatch):
+    _write_w3(tmp_path / "w3", _w3_shapes(NEMOCHONK), revision=NEMOCHONK.model_revision)
+    pending = []
+    def check_config(target, snap):  # the first step after the reads start
+        pending.append(len(files._pending))
+        raise RuntimeError("snapshot unreadable")
+    monkeypatch.setattr("hibana.model.nemochonk.model.check_config", check_config)
+    cfg = replace(EngineConfig(), w3_decode=True, w3_checkpoint=str(tmp_path / "w3"), w3_read_ahead_gib=1.0)
+    with engine_config.using(cfg), pytest.raises(RuntimeError, match="snapshot unreadable"):
+        load_nemochonk(tmp_path / "snap", device="cpu")
+    assert pending[0] > 0 and files._pending == {}
+
+
+def test_w3_read_ahead_reads_only_files_inside_the_checkpoint(tmp_path):
+    _write_w3(tmp_path / "w3", {"layers.0.mixer.qkvz": (3 * _H, _H)})
+    copies = CalibratedWeights(tmp_path / "w3", revision="r")
+    copies.weights["layers.0.mixer.qkvz"]["file"] = "../elsewhere.safetensors"
+    with pytest.raises(ValueError, match="directly inside the checkpoint"):
+        copies.read_ahead(["layers.0.mixer.qkvz"], 1 << 30)
+    assert copies.window is None and files._pending == {}

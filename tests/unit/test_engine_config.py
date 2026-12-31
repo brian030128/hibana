@@ -23,6 +23,14 @@ def test_accept_soft_is_a_finite_number_at_least_zero():
     assert EngineConfig.from_env({"HIBANA_ACCEPT_SOFT_GATE": "3:2.0"}).accept_soft_gate == "3:2.0"
 
 
+def test_w3_read_ahead_reads_the_environment():
+    assert EngineConfig.from_env({}).w3_read_ahead_gib == EngineConfig().w3_read_ahead_gib == 6.0
+    assert EngineConfig.from_env({"HIBANA_W3_READ_AHEAD_GIB": "0"}).w3_read_ahead_gib == 0.0  # off, not the default
+    for bad in ("-1", "inf", "nan"):
+        with pytest.raises(ValueError, match="HIBANA_W3_READ_AHEAD_GIB"):
+            EngineConfig.from_env({"HIBANA_W3_READ_AHEAD_GIB": bad})
+
+
 def test_environment_names_are_unchanged():
     c = EngineConfig.from_env({"HIBANA_W3_DECODE": "1", "HIBANA_DRAFT_HEAD": "w3", "HIBANA_SPEC": "4", "HIBANA_QSA_SPARSE_GRAPHS": "0",
                                "HIBANA_SSD": "1", "HIBANA_MAX_CONTEXT": "0", "HIBANA_TRACES_MAX_MIB": "",

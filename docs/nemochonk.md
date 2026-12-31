@@ -41,7 +41,9 @@ hibana chat nemochonk
 
 The consolidated loader ([hibana/weights/mistral.py](../hibana/weights/mistral.py)) streams one shard at a time and
 calls `posix_fadvise(POSIX_FADV_DONTNEED)` immediately after each shard closes so page-cache growth stays bounded on
-unified memory.
+unified memory. With the 3-bit copies on, their files are read and checked on the read pool from the start of the load,
+beside the trunk, in the order the attach takes them and at most `HIBANA_W3_READ_AHEAD_GIB` (6) GiB ahead of it
+([operations](operations.md)).
 
 ## Package
 

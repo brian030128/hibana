@@ -34,6 +34,7 @@ from hibana.model.nemochonk.moe import NemoChonkDenseFfn, NemoChonkShortcutMoe
 from hibana.model.nemochonk.vision import PixtralVision
 from hibana.model.nemochonk.wide_residual import WideResidualConnection, WideResidualReadout, wide_write_read_norm
 from hibana.target import NEMOCHONK, Target
+from hibana.weights import files
 from hibana.weights.mistral import MistralWeights
 
 
@@ -59,6 +60,27 @@ def arithmetic_identity(cfg, experts_per_token: int = EXPERTS_PER_TOKEN) -> dict
     if 0 < cfg.moe_keep < experts_per_token:  # NemoChonkShortcutMoe.keep: sharing on
         identity["moe_sharing"] = f"{cfg.moe_keep}:{cfg.moe_budget_per_request}:{cfg.moe_budget}"
     return identity
+
+
+def w3_read_order(target: Target, names, include_lm_head: bool) -> list[str]:
+    """The calibrated copies `NemoChonk.attach_calibrated` reads, in its order: block by block the mixer's (GDP: qkvz,
+    out; Sparse MQA: wqkv, wo), then the routed experts' (w1, w2, when the checkpoint holds both), then the head's.
+    From the layer pattern and the checkpoint's names alone, so the reads can start before the model is built."""
+    order = []
+    for i in range(target.num_layers):
+        mixer = {"linear_attention": ("qkvz", "out"), "full_attention": ("wqkv", "wo")}.get(target.layer_types[i], ())
+        order += [f"layers.{i}.mixer.{p}" for p in mixer if f"layers.{i}.mixer.{p}" in names]
+        experts = [f"layers.{i}.experts.w1", f"layers.{i}.experts.w2"]
+        if target.ffn_layer_types[i] == "moe" and all(e in names for e in experts):
+            order += experts
+    if include_lm_head and "output" in names:
+        order.append("output")
+    return order
+
+
+def _read_ahead_bytes() -> int:
+    """HIBANA_W3_READ_AHEAD_GIB in bytes (0: off)."""
+    return int(current().w3_read_ahead_gib * 2**30)
 
 
 def _copy_p(param: torch.Tensor, tensor: torch.Tensor, dev: torch.device, dtype: torch.dtype = torch.bfloat16) -> None:
@@ -358,7 +380,30 @@ class NemoChonk(nn.Module):
         return dst
 
     def attach_calibrated(self, calibrated, log=print, *, include_lm_head: bool = False) -> str:
-        """Attach calibrated 3-bit decode copies (`hibana/weights/nemochonk_w3_import.py`) for <=64-row decode/verify."""
+        """Attach calibrated 3-bit decode copies (`hibana/weights/nemochonk_w3_import.py`) for <=64-row decode/verify.
+
+        Their files are read and checked on the read pool ahead of their use, in `w3_read_order`, at most
+        HIBANA_W3_READ_AHEAD_GIB ahead (`CalibratedWeights.read_ahead`: started here unless the caller started it, as
+        `load_nemochonk` does before the trunk); each is still checked against the manifest's SHA-256 before it is
+        used. A failure forgets the reads started ahead."""
+        cap = _read_ahead_bytes()
+        if cap and calibrated.window is None:
+            calibrated.read_ahead(w3_read_order(self.target, calibrated.weights, include_lm_head), cap)
+        try:
+            identity = self._attach_calibrated(calibrated, log, include_lm_head)
+        except BaseException:
+            files.discard()
+            raise
+        finally:
+            window = calibrated.end_read_ahead()
+        if window is not None and log:
+            out_of_order = (f"; out of order: {window.skipped} planned files not taken, {window.unplanned} taken unplanned"
+                            if window.skipped or window.unplanned else "")
+            log(f"  w3: {window.ready} of {window.taken} files read ahead before they were taken "
+                f"(peak {window.peak / 2**30:.2f} GiB, cap {window.cap / 2**30:.2f} GiB){out_of_order}")
+        return identity
+
+    def _attach_calibrated(self, calibrated, log, include_lm_head: bool) -> str:
         weights = calibrated.weights
         dev = self.device
         attached = 0
@@ -612,6 +657,14 @@ def _load_vision_tensor(vision: PixtralVision, name: str, tensor: torch.Tensor, 
 
 def load_nemochonk(snap: Path | str, target: Target = NEMOCHONK, device: torch.device | str = "cuda", **kwargs) -> NemoChonk:
     """Load NemoChonk from a Mistral consolidated checkpoint directory, streaming one shard at a time."""
+    try:
+        return _load_nemochonk(snap, target, device, **kwargs)
+    except BaseException:
+        files.discard()  # the 3-bit copies' reads started ahead and not taken
+        raise
+
+
+def _load_nemochonk(snap: Path | str, target: Target, device: torch.device | str, **kwargs) -> NemoChonk:
     cfg = current()
     use_w3 = bool(cfg.w3_decode)
     w3_calibrated = None
@@ -627,6 +680,8 @@ def load_nemochonk(snap: Path | str, target: Target = NEMOCHONK, device: torch.d
             raise FileNotFoundError(f"NemoChonk 3-bit checkpoint missing manifest.json at {cfg.w3_checkpoint!r}. {hint}")
         from hibana.weights.w3_checkpoint import CalibratedWeights
         w3_calibrated = CalibratedWeights(cfg.w3_checkpoint, revision=target.model_revision)
+        if cap := _read_ahead_bytes():  # read and check the 3-bit copies on the read pool while the trunk loads
+            w3_calibrated.read_ahead(w3_read_order(target, w3_calibrated.weights, cfg.nemochonk_lm_head == "w3"), cap)
 
     snap, dev = Path(snap), torch.device(device)
     params = check_config(target, snap)
