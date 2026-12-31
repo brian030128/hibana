@@ -129,7 +129,7 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
             p.update(HIBANA_MAX_BATCH="16", HIBANA_SPEC_DEPTHS="8:7,16:7")
         if profile == "fast":
             # the mixed 3-bit weights and what was measured with them (docs/muse.md#fast): infer-bench core x1.26 `exact`'s
-            # speed at -0.9 points [-2.0, +0.2]. FP8 K/V: NVFP4's cost these weights 1.2 points of agreement with the BF16
+            # speed at -0.7 points [-1.7, +0.3]. FP8 K/V: NVFP4's cost these weights 1.2 points of agreement with the BF16
             # model. Drafts are accepted exactly: 3:2.0 with s 0.5 cost most of a 1.0 chrF++ loss on WMT24++
             p.update(HIBANA_MUSE_WEIGHTS="w3", HIBANA_MUSE_LM_HEAD="w3", HIBANA_MUSE_DRAFT="w3", HIBANA_MUSE_PREFILL="fp4",
                      HIBANA_KV_FORMAT="fp8", HIBANA_SPEC_POLICY="budget", HIBANA_SPEC_LOOKUP="47")
