@@ -64,6 +64,16 @@ def _positive(env: Mapping[str, str], name: str, default: int) -> int:
     return n
 
 
+def _nonnegative_float(env: Mapping[str, str], name: str, default: float) -> float:
+    raw = _str(env, name)
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return math.nan
+
+
 def _accept_soft(env: Mapping[str, str]) -> float:
     value = env.get("HIBANA_ACCEPT_SOFT") or "0"
     try:
@@ -144,6 +154,7 @@ class EngineConfig:
     flashnext_experts: str = "w3"             # HIBANA_FLASHNEXT_EXPERTS: w3 (the W3 checkpoint's 3-bit routed experts when it carries them) | nvfp4
     nemochonk_lm_head: str = "bf16"           # HIBANA_NEMOCHONK_LM_HEAD: bf16 (exact FP32 logits) | fp8 (MXFP8) | w3 (MXFP8 prefill + 3-bit decode)
     nemochonk_trunk: str = "nf12"             # HIBANA_NEMOCHONK_TRUNK: nf12 (lossless 12-bit GDP decode/verify) | fp8 | bf16
+    w3_read_ahead_gib: float = 6.0            # HIBANA_W3_READ_AHEAD_GIB: NemoChonk's 3-bit copies are read and checked on the read pool from the start of the load, in attach order, at most this many GiB ahead of the attach (0: each read when attached)
     vision: bool = False                      # HIBANA_VISION: load the checkpoint's vision encoder for image input
     vision_max_pixels: int = 16_777_216       # HIBANA_VISION_MAX_PIXELS: the Qwen targets' resize cap per image (16,384 tokens)
     # --- speculation
@@ -196,6 +207,7 @@ class EngineConfig:
     # --- diagnostics and benchmark loader
     debug_sync: bool = False                  # HIBANA_DEBUG_SYNC
     exit_on_failure: bool = False             # HIBANA_EXIT_ON_FAILURE: end the process when the engine fails, so a supervisor can restart it
+    shutdown_grace_s: float = 30.0            # HIBANA_SHUTDOWN_GRACE_S: seconds a stopping server gives in-flight HTTP requests before uvicorn cancels them (0: at once); the drain and the SSD persist follow (api/server._serve_http)
     bench_verify_state: str = "snapshots"     # HIBANA_BENCH_VERIFY_STATE
     moe_keep: int = 0                         # HIBANA_MOE_KEEP=k: top experts a token is guaranteed in decode and verify (0, or k >= the top-k: all)
     moe_budget: int = 0                       # HIBANA_MOE_BUDGET=[P:]B: distinct experts a decode or verify forward reads, min(B, P x requests); 0: off (moe.py route_budget)
@@ -212,6 +224,8 @@ class EngineConfig:
             raise ValueError(f"HIBANA_NEMOCHONK_TRUNK must be bf16, nf12 or fp8; got {self.nemochonk_trunk!r}")
         if self.muse_prefill not in ("exact", "fp8", "fp4"):
             raise ValueError(f"HIBANA_MUSE_PREFILL must be exact, fp8 or fp4; got {self.muse_prefill!r}")
+        if not math.isfinite(self.w3_read_ahead_gib) or self.w3_read_ahead_gib < 0:
+            raise ValueError(f"HIBANA_W3_READ_AHEAD_GIB={self.w3_read_ahead_gib}: a finite number of GiB >= 0 (0: off)")
         if self.qsa_prefill_backend not in ("original", "auto", "optimized"):
             raise ValueError("HIBANA_QSA_PREFILL_BACKEND must be original, auto, or optimized; "
                              f"got {self.qsa_prefill_backend!r}")
@@ -229,6 +243,8 @@ class EngineConfig:
         for name, v in (("HIBANA_HIDRAFT_POOL_GIB", self.hidraft_pool_gib), ("HIBANA_HIDRAFT_SSD_GIB", self.hidraft_ssd_gib)):
             if v < 0:
                 raise ValueError(f"{name}={v}: must be non-negative")
+        if not math.isfinite(self.shutdown_grace_s) or self.shutdown_grace_s < 0:
+            raise ValueError(f"HIBANA_SHUTDOWN_GRACE_S={self.shutdown_grace_s}: a finite number of seconds >= 0 (0: cancel at once)")
 
     @property
     def ssd_buffers(self) -> dict[str, int]:
@@ -271,6 +287,7 @@ class EngineConfig:
             flashnext_experts=_str(e, "HIBANA_FLASHNEXT_EXPERTS", "w3"),
             nemochonk_lm_head=_str(e, "HIBANA_NEMOCHONK_LM_HEAD", "bf16"),
             nemochonk_trunk=_str(e, "HIBANA_NEMOCHONK_TRUNK", "nf12"),
+            w3_read_ahead_gib=float(_str(e, "HIBANA_W3_READ_AHEAD_GIB") or 6.0),
             vision=_flag(e, "HIBANA_VISION"),
             vision_max_pixels=_positive(e, "HIBANA_VISION_MAX_PIXELS", 16_777_216),
             spec=_str(e, "HIBANA_SPEC"),
@@ -318,6 +335,7 @@ class EngineConfig:
             trace_confidence=_flag(e, "HIBANA_TRACE_CONFIDENCE"),
             debug_sync=_flag(e, "HIBANA_DEBUG_SYNC"),
             exit_on_failure=_flag(e, "HIBANA_EXIT_ON_FAILURE"),
+            shutdown_grace_s=_nonnegative_float(e, "HIBANA_SHUTDOWN_GRACE_S", 30.0),
             bench_verify_state=e.get("HIBANA_BENCH_VERIFY_STATE", "snapshots"),
             moe_keep=_int(e, "HIBANA_MOE_KEEP", 0),
             moe_budget=budget[1],

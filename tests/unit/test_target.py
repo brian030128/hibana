@@ -1,10 +1,14 @@
 """The target descriptor reproduces the 27B's pinned constants and derived geometry."""
+import json
+from pathlib import Path
+
 import pytest
 
 from hibana import config
 from hibana.target import DEFAULT_TARGET, FLASHNEXT, GLM54, INKLING, MUSE, NEMOCHONK, NEMOTRON, QWEN38, QWEN4, TARGETS, get
 from hibana.cache import ledger, state_pool
 from hibana.cache.spec_budget import verify_bytes
+from hibana.launch.settings import ALIASES, SERVED
 
 
 def test_default_target_matches_the_pinned_constants():
@@ -91,3 +95,12 @@ def test_glm54_target_geometry():
     assert len(t.attention_layer_ids) == 78 and t.gdn_layer_ids == []
     assert (t.num_experts, t.experts_per_token, t.moe_intermediate_size) == (256, 8, 2048)
     assert (t.indexer_budget, t.stop_token_ids, t.chat_format) == (2048, (154820, 154827, 154829), "glm")
+
+
+def test_models_json_lists_every_served_model():
+    """docs/models.json, for the website, follows the targets: one added, removed or repinned changes there too."""
+    models = {m["id"]: m for m in json.loads((Path(__file__).parents[2] / "docs" / "models.json").read_text())}
+    assert set(models) == set(SERVED)
+    for name, m in models.items():
+        t = get(ALIASES[name])
+        assert (m["huggingface"], m["download_gb"]["w3"] > 0) == (t.model_id, t.w3_repo is not None), name

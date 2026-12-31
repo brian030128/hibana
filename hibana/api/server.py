@@ -757,13 +757,19 @@ def _text_of(content) -> str:
 
 def _message_boundary(tok, rendered: str, head: str) -> tuple[list[int], int]:
     """Encode `rendered` and find where its last message starts: the token at which `head` (the render of the
-    conversation without its last message) ends. With a tokenizer that reports offsets (`encode_with_offsets`), the token
+    conversation without its last message) ends. With a tokenizer that finds a special token there while encoding
+    (`encode_with_boundary`, Tekken), that token; else with one that reports offsets (`encode_with_offsets`), the token
     that starts exactly where the head ends, from the one encode; otherwise the head encoded on its own, if
     its tokens are a prefix of the prompt's. 0 when the head is not a prefix of the rendered text or no token starts
     where it ends."""
     with_offsets = getattr(tok, "encode_with_offsets", None)
     if not head or len(head) >= len(rendered) or not rendered.startswith(head):
         return tok.encode(rendered), 0
+    with_boundary = getattr(tok, "encode_with_boundary", None)
+    if with_boundary is not None:
+        ids, i = with_boundary(rendered, len(head))
+        if i is not None:
+            return ids, i if 0 < i < len(ids) else 0
     if with_offsets is not None:
         ids, offsets = with_offsets(rendered)
         i = bisect.bisect_left([start for start, _ in offsets], len(head))
@@ -855,7 +861,11 @@ def _serve_http(
 ) -> None:
     """uvicorn.run, except that a handled SIGTERM ends here instead of being raised again once the server stops: in
     a container the server is PID 1 and ignores it, but run directly (from the venv, as the launchers do) it would end
-    the process before the engine drains and its cached prefixes persist."""
+    the process before the engine drains and its cached prefixes persist.
+
+    On SIGTERM uvicorn stops accepting connections and gives the in-flight requests HIBANA_SHUTDOWN_GRACE_S to finish,
+    then cancels the rest: each cancelled handler cancels its engine request, whose sequence still enters the prefix
+    tree, and its client sees the response cut off. The engine's drain and the persist come after, whatever the grace."""
     import contextlib
 
     import uvicorn
@@ -872,7 +882,7 @@ def _serve_http(
         host=host,
         port=port,
         log_level="warning",
-        timeout_graceful_shutdown=30,
+        timeout_graceful_shutdown=engine_config.current().shutdown_grace_s,
         ssl_certfile=ssl_certfile,
         ssl_keyfile=ssl_keyfile,
         ssl_ca_certs=ssl_ca_certs,

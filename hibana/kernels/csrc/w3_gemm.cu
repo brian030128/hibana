@@ -414,7 +414,12 @@ constexpr int kWWords = 3 * 32 + kScaleWords;  // uint4 per 32-row weight block 
 template <int MT, int WM, int WN, bool XG>
 constexpr int stage_bytes() { return WM * MT * 16 * kChunk + WN * kWWords * 16 + (XG ? WM * MT * 16 * 16 : 0); }
 
-template <int MT, int WM, int WN, bool XG, int STAGES>
+// ptxas schedules an entry whose mangled name contains `cutlass` differently, for better or worse per kernel. On GB10
+// <2, 2, 4, true, 4>, which the 27B verifies four requests with, gains: 201 -> 178 us a launch.
+struct plain;
+struct cutlass_named;
+
+template <int MT, int WM, int WN, bool XG, int STAGES, class Name>
 __global__ void __launch_bounds__(WM * WN * 32, 1) w3_wide_kernel(
     __nv_bfloat16* __restrict__ y, float* __restrict__ ws, int* __restrict__ counters,
     const uint8_t* __restrict__ x, const float* __restrict__ x_scale, const int x_scale_stride,
@@ -603,7 +608,8 @@ void launch(torch::Tensor y, torch::Tensor ws, torch::Tensor counters, torch::Te
             int M, int N, int K, int splits) {
   constexpr int BM = WM * MT * 16, smem = STAGES * stage_bytes<MT, WM, WN, XG>();
   static_assert(smem <= 101376, "more shared memory than an SM120 block may use");
-  auto kernel = w3_wide_kernel<MT, WM, WN, XG, STAGES>;
+  using Name = std::conditional_t<MT == 2 && WM == 2 && WN == 4 && XG && STAGES == 4, cutlass_named, plain>;
+  auto kernel = w3_wide_kernel<MT, WM, WN, XG, STAGES, Name>;
   static const bool sized = [&] {  // once per instantiation, before any graph capture
     C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     return true;

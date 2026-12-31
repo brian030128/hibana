@@ -706,6 +706,8 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     for key in ("HIBANA_W3_DECODE", "HIBANA_DEVICE_ACCEPT", "HIBANA_MTP_SAMPLE"):
         _check(values.get(key, "0") in ("0", "1"), f"{key} must be 0 or 1")
     _check(_finite_nonnegative(values.get("HIBANA_ACCEPT_SOFT", "0")), "HIBANA_ACCEPT_SOFT must be a finite number >= 0 (0: exact)")
+    _check(_finite_nonnegative(values.get("HIBANA_SHUTDOWN_GRACE_S", "30")),
+           "HIBANA_SHUTDOWN_GRACE_S must be a finite number >= 0 (0: cancel at once)")
     _check(soft_gate(values.get("HIBANA_ACCEPT_SOFT_GATE", "off")) is not None,
            "HIBANA_ACCEPT_SOFT_GATE must be K:M (top K >= 1 within M >= 0 nats) or off")
     batch = values.get("HIBANA_MAX_BATCH", "4")

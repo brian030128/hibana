@@ -41,7 +41,9 @@ hibana chat nemochonk
 
 The consolidated loader ([hibana/weights/mistral.py](../hibana/weights/mistral.py)) streams one shard at a time and
 calls `posix_fadvise(POSIX_FADV_DONTNEED)` immediately after each shard closes so page-cache growth stays bounded on
-unified memory.
+unified memory. With the 3-bit copies on, their files are read and checked on the read pool from the start of the load,
+beside the trunk, in the order the attach takes them and at most `HIBANA_W3_READ_AHEAD_GIB` (6) GiB ahead of it
+([operations](operations.md)).
 
 ## Package
 
@@ -121,7 +123,9 @@ and pairs with `chat_format="mistral"` (`[SYSTEM_PROMPT]`, `[INST]`, `[/INST]`, 
 `[TOOL_RESULTS]`). `Target.text_tokens` (`[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`, `[CALL_ID]`) are decoded
 even when `Detokenizer` runs with `skip_special=True`, so real EOS (`</s>`, token ID `2`) is stripped by token ID while
 parser tags are preserved for [hibana/api/parsers/mistral.py](../hibana/api/parsers/mistral.py) and literal `<s>`/`</s>`
-text passes through untouched.
+text passes through untouched. `encode` keeps the ids of plain segments (the text between special tokens) of 256
+characters or more, up to 16M characters, least recently used out; without `HIBANA_VISION=1` the server also finds
+where the last chat message starts while encoding, so a conversation's next turn encodes only its new text.
 
 With `HIBANA_VISION=1`, `PixtralVision` (`30` layers, `hidden = 2048`, `patch = 14`, `spatial_merge = 2`,
 `max_image_size = 1540`) encodes images and [hibana/api/media.py](../hibana/api/media.py) expands image grids with

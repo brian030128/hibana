@@ -116,7 +116,8 @@ engine, pools and graphs read `executor.target`; do not add module-level
 constants for a new model, and keep `config.py` describing the 27B for the
 tools that import it. Validate a new target with layer-by-layer parity
 against a reference server, the CPU contracts, the GPU lifecycle suites and a
-`tools/evaluate.py` run (quality and speed) before it is served.
+`tools/evaluate.py` run (quality and speed) before it is served. List it in
+`docs/models.json`, for the website and other tools ([fields](docs/README.md)).
 
 ## Add a proposer
 
