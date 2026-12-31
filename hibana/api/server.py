@@ -861,7 +861,11 @@ def _serve_http(
 ) -> None:
     """uvicorn.run, except that a handled SIGTERM ends here instead of being raised again once the server stops: in
     a container the server is PID 1 and ignores it, but run directly (from the venv, as the launchers do) it would end
-    the process before the engine drains and its cached prefixes persist."""
+    the process before the engine drains and its cached prefixes persist.
+
+    On SIGTERM uvicorn stops accepting connections and gives the in-flight requests HIBANA_SHUTDOWN_GRACE_S to finish,
+    then cancels the rest: each cancelled handler cancels its engine request, whose sequence still enters the prefix
+    tree, and its client sees the response cut off. The engine's drain and the persist come after, whatever the grace."""
     import contextlib
 
     import uvicorn
@@ -878,7 +882,7 @@ def _serve_http(
         host=host,
         port=port,
         log_level="warning",
-        timeout_graceful_shutdown=30,
+        timeout_graceful_shutdown=engine_config.current().shutdown_grace_s,
         ssl_certfile=ssl_certfile,
         ssl_keyfile=ssl_keyfile,
         ssl_ca_certs=ssl_ca_certs,

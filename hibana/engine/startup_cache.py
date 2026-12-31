@@ -26,7 +26,7 @@ import torch
 RUN_ONLY = frozenset({"results", "model_alias", "max_queued", "reasoning_effort", "w3_warning", "w3_read_ahead_gib",
                       "exit_on_failure", "host_floor_gib",
                       "kv_pool_tokens", "traces", "traces_max_mib", "ssd", "ssd_gib", "ssd_dir", "ssd_trace",
-                      "ssd_writers", "ssd_block_tokens", "ssd_staging_mib", "ssd_chunk_mib"})
+                      "ssd_writers", "ssd_block_tokens", "ssd_staging_mib", "ssd_chunk_mib", "shutdown_grace_s"})
 
 
 def tree_hash(root: Path) -> str:
