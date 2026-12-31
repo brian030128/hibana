@@ -22,3 +22,9 @@ behavior, update its page in the same pull request (`python3 tools/check_links.p
 | [3-bit calibration](w3-calibration.md) | Fitting and serving the calibrated 3-bit copies |
 | [Evaluation](evaluation.md) | Measuring a build or a change, the lossy-change gate, nightly and weekly GB10 checks |
 | [Profiling](../profiling/README.md) | In-process profilers |
+
+[models.json](models.json) lists every served model for the website and other tools, newest first. `id` is the name
+`hibana serve` takes; `download_gb` is the `model` with its default drafter, and its 3-bit copy `w3` (0 without one);
+`images` is `yes`, `no` or `optional` (`HIBANA_VISION=1`); `sparks` are the counts it serves on; `first` is what to do
+before serving it. `speed` is one request on one Spark on `fast`, in tokens a second, with vLLM's on the same `test`;
+`quality` is the percent right on `fast` and on `exact`. Leave out what has not been measured.
