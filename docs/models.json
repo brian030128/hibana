@@ -6,11 +6,11 @@
     "parameters": "30B",
     "about": "A dense model trained for the Spark's 4-bit format.",
     "huggingface": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
-    "download_gb": {"model": 19, "w3": 0},
+    "download_gb": {"model": 39, "w3": 0},
     "images": "no",
     "sparks": [1],
-    "speed": {"tok_s": 38.0, "test": "8K prompt, reading it included", "vllm": 31.6},
-    "quality": {"score": 93.5, "exact": 94.0, "test": "5 tasks", "full": "Five tasks, 770 answers"}
+    "speed": {"tok_s": 48.2, "test": "8K prompt, reading it included", "vllm": 31.6},
+    "quality": {"score": 93.3, "exact": 94.0, "test": "5 tasks", "full": "Five tasks, 770 answers"}
   },
   {
     "id": "glm54",
