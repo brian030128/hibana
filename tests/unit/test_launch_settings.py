@@ -602,6 +602,7 @@ def test_muse_serves_its_dflash2_draft_exactly(env):
     assert W3_PIN in [pin[1:] for pin in pinned_snapshots(fast)] and fast.engine_env(None)["HIBANA_MUSE_WEIGHTS"].endswith(W3_PIN[1])
     assert len(pinned_snapshots(release)) == 2 and EngineConfig.from_env(release.engine_env(None)).muse_weights is None
     assert not resolve({**env, "HIBANA_SPEC": "0"}, "muse", "fast").get("HIBANA_SPEC_LOOKUP")  # plain decode has nothing to copy into
+    assert not resolve({**env, "HIBANA_MAX_BATCH": "2"}, "muse", "fast").get("HIBANA_SPEC_TREE")  # verified in the four-request graphs
     for wrong in ({"HIBANA_PROPOSER": "mtp"}, {"HIBANA_W3_DECODE": "1"}, {"HIBANA_DRAFT_PRECISION": "fp8"}, {"HIBANA_VERIFY_STATE": "reconstruct"}):
         with pytest.raises(ValueError, match="Muse"):
             resolve({**env, **wrong}, "muse")

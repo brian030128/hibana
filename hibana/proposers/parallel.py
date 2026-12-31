@@ -490,7 +490,8 @@ class ParallelProposer:
         if not sampled:
             from hibana.kernels.draft_selection import greedy_lattice
             tokens = greedy_lattice(candidates, scores)
-            return Proposal(tokens, acceptance=self.acceptance(candidates, scores, tokens) if self.score_drafts else None)
+            return Proposal(tokens, acceptance=self.acceptance(candidates, scores, tokens) if self.score_drafts else None,
+                            lattice=(candidates, scores))
         # One batched walk of the lattice for every row (rejection.sample_lattice): each step draws from the
         # request's law over the candidates that follow its previous choice, with the request's own generator.
         if candidates.is_cuda:  # one fused kernel; Philox draws at each request's (seed, round offset)
@@ -504,7 +505,8 @@ class ParallelProposer:
             tokens_s, laws = sampled_lattice(candidates, scores, params, rng)
         else:
             tokens_s, laws = sample_lattice(candidates, scores, [r.params for r in requests], [r.generator for r in requests])
-        return Proposal(tokens_s, laws, candidates, acceptance=self.acceptance(candidates, scores, tokens_s) if self.score_drafts else None)
+        return Proposal(tokens_s, laws, candidates, acceptance=self.acceptance(candidates, scores, tokens_s) if self.score_drafts else None,
+                        lattice=(candidates, scores))
 
     def passed(self, requests, *, graphs):
         """A round whose drafts are not this drafter's (`Lookup`): what `propose` does beside drafting."""

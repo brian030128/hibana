@@ -355,6 +355,7 @@ class RaggedVerifyGraphs:
                     st["norm"] = torch.index_select(out["norm"], 0, st["unpack"], out=o["norm"])
                     st["features"] = {lid: torch.index_select(f, 0, st["unpack"], out=o["features"][lid])
                                       for lid, f in (out.get("features") or {}).items()}
+                    st["queries"] = (out.get("features") or {}).get("queries")  # packed, there once the pick layer signals
                     st["logits"] = o["logits"][:logits.shape[0]]
                     st["logits"].copy_(logits)
                     st["argmax"] = torch.index_select(torch.argmax(st["logits"], -1), 0, st["unpack"], out=o["argmax"])

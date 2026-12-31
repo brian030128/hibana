@@ -132,7 +132,7 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
             # speed at -0.7 points [-1.7, +0.3]. FP8 K/V: NVFP4's cost these weights 1.2 points of agreement with the BF16
             # model. Drafts are accepted exactly: 3:2.0 with s 0.5 cost most of a 1.0 chrF++ loss on WMT24++
             p.update(HIBANA_MUSE_WEIGHTS="w3", HIBANA_MUSE_LM_HEAD="w3", HIBANA_MUSE_DRAFT="w3", HIBANA_MUSE_PREFILL="fp4",
-                     HIBANA_KV_FORMAT="fp8", HIBANA_SPEC_POLICY="budget", HIBANA_SPEC_LOOKUP="47")
+                     HIBANA_KV_FORMAT="fp8", HIBANA_SPEC_POLICY="budget", HIBANA_SPEC_LOOKUP="47", HIBANA_SPEC_TREE="32")
         return p
     if target in registry.ENGINES:
         return registry.profile(target, profile, experts=flashnext_experts, tp=tp, proposer=proposer)
@@ -688,8 +688,11 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     if defaults.get("HIBANA_SPEC_POLICY") == values.get("HIBANA_SPEC_POLICY") == "budget" and values.get("HIBANA_SPEC") == "0" \
             and "HIBANA_SPEC_POLICY" not in {**user, **(overrides or {})}:
         values.pop("HIBANA_SPEC_POLICY")  # plain decode: the profile's adaptive verification has nothing to verify
-        if "HIBANA_SPEC_LOOKUP" not in {**user, **(overrides or {})}:
-            values.pop("HIBANA_SPEC_LOOKUP", None)
+        for k in ("HIBANA_SPEC_LOOKUP", "HIBANA_SPEC_TREE"):
+            if k not in {**user, **(overrides or {})}:
+                values.pop(k, None)
+    if values.get("HIBANA_MAX_BATCH", "4") in ("1", "2", "3") and "HIBANA_SPEC_TREE" not in {**user, **(overrides or {})}:
+        values.pop("HIBANA_SPEC_TREE", None)  # a tree is verified in the four-request graphs
     if name in registry.ENGINES:
         registry.settings(name).apply_defaults(values, {**user, **(overrides or {})})
     values["HIBANA_PROFILE"] = profile

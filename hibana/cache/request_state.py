@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Callable
 import torch
 
 from hibana.cache.snapshot import GRID, Snapshot
+from hibana.engine.upload import upload
 
 if TYPE_CHECKING:
     from hibana.engine.request import Request
@@ -318,6 +319,12 @@ class StateManager:
         if req.reservation.full_pages is None:
             req.reservation.full_pages = torch.cat([req.pages, req.reservation.pages])
         return req.reservation.full_pages
+
+    def reorder(self, req: Request, order: list[int]) -> None:
+        """Put the reservation's pages `order` first: a tree's accepted path, whose rows were written where they stood."""
+        pending = req.reservation
+        order = order + sorted(set(range(len(pending.ids))) - set(order))
+        req.reservation = Reservation(pending.pages[upload(order, torch.int64, pending.pages.device)], [pending.ids[i] for i in order])
 
     def commit(self, req: Request, count: int, *, ssm=None, conv=None, aux: dict | None = None) -> None:
         """Keep count verify inputs, or publish a successful in-place decode.

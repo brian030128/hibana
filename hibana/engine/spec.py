@@ -20,7 +20,7 @@ from hibana.engine.upload import upload
 from hibana.engine.depth import AcceptanceDepth, RowBudget
 from hibana.distributed import all_reduce_max, all_reduce_min, get_tp_info
 from hibana.engine import graph_set, sampling_rng, startup_cache
-from hibana.engine.rejection import Proposal, distribution, verify_batch, verify_rows
+from hibana.engine.rejection import Proposal, distribution, draw, verify_batch, verify_rows
 from hibana.engine.sampler import SamplingParams, request_logprobs
 from hibana.engine import accept_graphs
 from hibana.engine.accept_graphs import AcceptGraphs
@@ -45,6 +45,7 @@ class Verification:
     # acceptance limit, each draft's packed row for the relaxed rule: int64 [b, width - 1], -1 past the request's limit,
     # None without relaxed requests), the bucket's slots and every sequence's KV pages, padded sequences included.
     ragged: tuple | None = None
+    tree: object = None  # a lone request's tree of drafts (engine/draft_tree.Tree), its sequences those of `ragged`
     slots_all: torch.Tensor | None = None
     rope_positions: torch.Tensor | None = None  # positions plus each request's image delta (engine/mrope.py)
     kv_all: list | None = None
@@ -52,6 +53,8 @@ class Verification:
 
 class SpecDecoder:
     aux_windows: dict = {}  # class attribute: test decoders skip __init__
+    tree_rows = 0  # HIBANA_SPEC_TREE, under the row budget
+    trees = 0  # rounds that verified a tree
     # Called where a round's host waits for the GPU (a drafted column, the acceptance result): the engine loop hands
     # streamed tokens to the HTTP side there, off the host's path between rounds (engine/loop.py).
     on_wait = None
@@ -138,6 +141,11 @@ class SpecDecoder:
             proposer.score_drafts = True
             self.short_drafts = bool(caps) and proposer.requirements.capabilities.short_drafts
             self.verify_depths = (self.depth_policy.caps[1],) if self.whole_single else self.depth_policy.verify_depths
+            if current().spec_tree:
+                from hibana.engine.draft_tree import SEQUENCES
+                if not self.whole_single or SEQUENCES not in rows:
+                    raise ValueError(f"HIBANA_SPEC_TREE needs a target without recurrent layers and HIBANA_MAX_BATCH of at least {SEQUENCES}")
+                self.tree_rows = current().spec_tree
         self.width_graphs = {}
         self.device = executor.device
         n = executor.max_batch
@@ -231,6 +239,8 @@ class SpecDecoder:
         else:
             self.proposer.capture_graphs(log=log)
         self.measure_costs(log=log)
+        if self.tree_rows:
+            self.single_ms = self.verify_graphs.time_replay(1, min(self.COST_CONTEXT, self.ex.max_context - 1), self.COST_REPLAYS)
         if self.lookup:
             self.width_graphs[self.lookup.tokens] = VerifyGraphs(self, self.lookup.tokens, sizes=(1,))
             self.width_graphs[self.lookup.tokens].capture(log=log)
@@ -272,6 +282,8 @@ class SpecDecoder:
             out["adaptive"] = policy.stats()
         if getattr(self, "lookup", None) is not None:
             out["lookup"] = {"rounds": self.lookup.rounds, "acceptance": round(self.lookup.rate, 3)}
+        if self.tree_rows:
+            out["tree"] = {"rounds": self.trees, "single_ms": round(getattr(self, "single_ms", 0.0), 2)}
         if self.timing:  # phase split is only meaningful with the synchronizing timers on
             out.update({
                 "draft_ms_per_round": 1000 * self.draft_seconds / r,
@@ -475,8 +487,8 @@ class SpecDecoder:
         if timing:
             torch.cuda.synchronize()
         t0 = time.perf_counter()
-        new_pages_flat = ex.state.reserve(reqs, self.steps)
-        new_pages = new_pages_flat.view(b_sz, self.steps)
+        width = max(self.steps, self.tree_rows) if b_sz == 1 else self.steps
+        new_pages = ex.state.reserve(reqs, width).view(b_sz, width)
         host = self._host_rows
         for i, r in enumerate(reqs):
             if r.committed_len != r.context_len - 1:
@@ -506,6 +518,10 @@ class SpecDecoder:
         if (y.shape != (b_sz, drafted) or y.dtype != torch.int64 or y.device.type != self.device.type
                 or (self.device.index is not None and y.device.index != self.device.index)):
             raise ValueError("proposer must return int64 [batch, k] on the target device")
+        if (self.tree_rows and proposal.lattice is not None and b_sz == 1 and ex.use_graphs and reqs[0].grammar is None
+                and not reqs[0].params.relaxed):
+            if (batch := self._prepare_tree(reqs[0], proposal, toks_t, poss_t, slots_t, new_pages, t0)) is not None:
+                return batch
         if ragged is not None and packed and ex.use_graphs:
             return self._prepare_ragged(reqs, proposal, k, copied, toks_t, poss_t, slots_t, new_pages, sampled, t0, timing)
         return self._block(reqs, proposal.head(k), k, toks_t, poss_t, slots_t, new_pages, sampled, t0, timing)
@@ -630,6 +646,102 @@ class SpecDecoder:
                             ragged=(bucket, rows, lengths + padded, width, limits, cells), slots_all=slots_all, kv_all=kv_all,
                             rope_positions=self._rope(positions, reqs, lengths))
 
+    # What a further sequence of a tree costs beside its rows, ms a cached token: its own read of the full layers' K/V
+    TREE_CONTEXT_MS = 3.4e-5
+
+    def _prepare_tree(self, req, proposal, toks_t, poss_t, slots_t, new_pages, t0) -> Verification | None:
+        """A lone request's round as a tree of drafts, or None where its block alone is worth more."""
+        sampled = not req.params.greedy
+        from hibana.engine import draft_tree
+        ex, d, policy = self.ex, self.device, self.depth_policy
+        bucket, shifts = draft_tree.SEQUENCES, policy.shifts[sampled]
+        rate, context = policy.rate.get((1, sampled), 0.1), req.committed_len
+        sizes = [r for r in self.ragged_graphs.budgets[bucket] if r <= self.tree_rows]
+
+        def fit(nodes, chains):
+            return next((r for r in sizes if r >= nodes + bucket - chains), None)
+
+        def price(nodes, chains):
+            if chains == 1:
+                return rate * self.single_ms
+            rows = fit(nodes, chains)
+            return None if rows is None else rate * (policy.costs[bucket, rows] + (chains - 1) * context * self.TREE_CONTEXT_MS)
+
+        rows_l = draft_tree.table(*proposal.lattice, self.proposer.calibration, shifts)
+        tree = draft_tree.grow(rows_l, self.tree_rows, price)
+        chance, previous = [], 0
+        for position in rows_l:
+            q, previous, _ = position[previous][0]
+            chance.append(q)
+        policy._round = None if sampled and tree is None else {id(req): chance}  # `observe` moves the shifts by the block's outcome, tree or not
+        if tree is None:
+            return None
+        rows = fit(len(tree.tokens), len(tree.chains))
+        lengths = [len(chain) for chain in tree.chains] + [1] * (bucket - len(tree.chains))
+        spare = rows - sum(lengths)
+        padding = rows - len(tree.tokens)
+        order = [node for chain in tree.chains for node in chain]
+        depth = [len(tree.path(node)) - 1 for node in order]
+        if bucket > len(tree.chains):
+            lengths[-1] += spare
+        else:  # no padded sequence: the last branch takes the spare rows after its own, on pages of the reservation
+            lengths[-1] += spare
+            order += range(len(tree.tokens), rows)
+            depth += [depth[-1]] * spare
+            padding = 0
+        if max(lengths) > self.steps:
+            return None
+        self.trees += 1
+        host = upload([order, depth, [max(0, tree.tokens[n]) if n < len(tree.tokens) else 0 for n in order]], torch.int64, d)
+        tokens, positions = host[2].clone(), poss_t[0] + host[1]
+        tokens[:1] = toks_t[:1]
+        own = new_pages[0]
+        pages = own.index_select(0, host[0]).to(torch.int32)
+        kv_all, at = [], 0
+        for i, chain in enumerate(tree.chains):
+            n = lengths[i]
+            above = tree.path(tree.parents[chain[0]]) if i else []
+            seen = pages[at:at + n] if not above else torch.cat([own[upload(above, torch.int64, d)].to(torch.int32), pages[at:at + n]])
+            kv_all.append(torch.cat([req.pages, seen]))
+            at += n
+        if padding:
+            zeros = torch.zeros(padding, dtype=torch.int64, device=d)
+            tokens, positions = torch.cat([tokens, zeros]), torch.cat([positions, zeros])
+            pages = torch.cat([pages, ex.kv_pool.pad_pages(padding).to(torch.int32)])
+            kv_all += [torch.zeros(n + 1, dtype=torch.int32, device=d) for n in lengths[len(tree.chains):]]
+        slots = torch.cat([slots_t, torch.zeros(bucket - 1, dtype=slots_t.dtype, device=d)])
+        return Verification([req], proposal, sampled, tokens, positions, pages, slots_t, kv_all[:1], t0, time.perf_counter(),
+                            ragged=(bucket, rows, lengths, max(lengths), None, None), slots_all=slots, kv_all=kv_all, tree=tree)
+
+    def _verify_tree(self, batch: Verification) -> None:
+        bucket, rows, lengths, width, *_ = batch.ragged
+        tree, req, d = batch.tree, batch.requests[0], self.device
+        st = self.ragged_graphs.run(bucket, rows, lengths, width, batch.tokens, batch.positions, batch.pages, batch.slots_all, batch.kv_all)
+        early = getattr(self.proposer, "pick_during_verify", None)
+        if early is not None and st["queries"] is not None:
+            early(batch.requests, batch.kv_all, {"queries": st["queries"]}, rows, self.waiting)
+        at = {node: i * width + j for i, chain in enumerate(tree.chains) for j, node in enumerate(chain)}
+        self.waiting()
+        # The target's choice at every node: its argmax, or a draw from its law there. The tree is fixed before any draw, so
+        # following the draws from the pending token emits exactly what sampling token by token would.
+        z = st["argmax"]
+        if batch.sampled:
+            z = draw(st["logits"][:rows], req.params, req.generator).index_select(0, st["unpack"][:len(tree.chains) * width])
+        argmax = z[:len(tree.chains) * width].tolist()
+        path = tree.accept([argmax[at[node]] for node in range(len(tree.tokens))])
+        cells = upload([at[node] for node in path], torch.int64, d)
+        rows_of = lambda t: t.index_select(0, cells)[None]  # noqa: E731
+        norm = rows_of(st["norm"]) if self.proposer.requirements.features.final_norm else None
+        layers = {lid: rows_of(value) for lid, value in st["features"].items()} if st["features"] else None
+        self.ex.state.reorder(req, path)
+        y = upload([[tree.tokens[node] for node in path[1:]]], torch.int64, d).view(1, len(path) - 1)
+        kept, block = 0, tree.block
+        while kept < min(len(path), len(block)) and argmax[at[path[kept]]] == block[kept]:
+            kept += 1
+        self._accept([req], y, rows_of(z), VerifiedFeatures(norm, layers), batch.started, batch.prepared, limits=[len(tree.tokens) - 1],
+                     logits=st["logits"], width=len(path), row_map=st["unpack"].index_select(0, cells),
+                     block=(kept, kept if kept == len(path) else len(block)))  # past the path's end the target's choice is unknown
+
     def _with_copies(self, proposal, drafts, at, own) -> Proposal:
         """The proposal with every draft of `drafts` [b, steps - 1], the rows `at` copied (`own`): their law a point mass."""
         if proposal.probabilities is None:
@@ -665,6 +777,8 @@ class SpecDecoder:
                      limits=limits, logits=logits, width=width, row_map=row_map)
 
     def verify(self, batch: Verification) -> None:
+        if batch.tree is not None:
+            return self._verify_tree(batch)
         if batch.ragged is not None:
             return self._verify_ragged(batch)
         b_sz, k = batch.proposal.tokens.shape
@@ -820,9 +934,10 @@ class SpecDecoder:
                      logits=logits, width=batch.proposal.tokens.shape[1] + 1)
 
     def _accept(self, reqs, y, z, features: VerifiedFeatures, t0, t1, *, proposal=None, relaxed=None, confidence=None,
-                limits=None, logits=None, width=None, row_map=None) -> None:
+                limits=None, logits=None, width=None, row_map=None, block=None) -> None:
         """`logits` hold the verify rows, request i's row j at i * width + j (through `row_map` when packed): the
-        emitted tokens' logprobs, for requests that report them."""
+        emitted tokens' logprobs, for requests that report them. `block`: (accepted, verified) of the drafter's block for the
+        depth policy, where the drafts were a tree."""
         if self.timing:
             torch.cuda.synchronize()
         t2 = time.perf_counter()
@@ -945,7 +1060,7 @@ class SpecDecoder:
             if i in getattr(self, "_copied", ()):
                 self.lookup.observe(a, depth)
             elif observe is not None:
-                observe(r, depth, a)
+                observe(r, *((depth, a) if block is None else block[::-1]))
             relaxed_here = min(used[i], count)  # stop truncation can cut accepted tokens
             self.relaxed_accepts += relaxed_here
             r.spec_relaxed += relaxed_here

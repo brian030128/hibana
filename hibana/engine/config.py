@@ -165,6 +165,7 @@ class EngineConfig:
     spec_adaptive_batch: int = 0              # HIBANA_SPEC_ADAPTIVE_BATCH: largest batch using AcceptanceDepth (0: AcceptanceDepth.ADAPTIVE_BATCH, 4)
     spec_policy: str = "fixed"                # HIBANA_SPEC_POLICY: fixed | budget (engine/depth.RowBudget: verified drafts from scores and measured costs)
     spec_lookup: int = 0                      # HIBANA_SPEC_LOOKUP: tokens a round copies from the request's own text as drafts where its last ones recur (proposers/lookup.py; 0: off)
+    spec_tree: int = 0                        # HIBANA_SPEC_TREE: rows a lone request may verify as a tree of drafts under HIBANA_SPEC_POLICY=budget (engine/draft_tree.py; 0: off)
     draft_dir: str | None = None              # HIBANA_DRAFT
     hidraft: bool | None = None               # HIBANA_HIDRAFT: a sliding-window DFlash2 draft past its window reads the 64-token pages the target attends to most, packed before its last HIBANA_HIDRAFT_RECENT tokens (proposers/parallel.py; unset: where they apply, on one Spark; 1: required; 0: off)
     hidraft_budget: int = 0                   # HIBANA_HIDRAFT_BUDGET: context tokens such a draft reads, pages and recent tokens together (0: its trained window less one)
@@ -297,6 +298,7 @@ class EngineConfig:
             spec_adaptive_batch=_int(e, "HIBANA_SPEC_ADAPTIVE_BATCH", 0),
             spec_policy=_str(e, "HIBANA_SPEC_POLICY", "fixed"),
             spec_lookup=_int(e, "HIBANA_SPEC_LOOKUP", 0),
+            spec_tree=_int(e, "HIBANA_SPEC_TREE", 0),
             draft_dir=_str(e, "HIBANA_DRAFT"),
             hidraft=None if _str(e, "HIBANA_HIDRAFT") is None else _flag(e, "HIBANA_HIDRAFT"),
             hidraft_budget=_int(e, "HIBANA_HIDRAFT_BUDGET", 0),

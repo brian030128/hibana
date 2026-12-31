@@ -26,6 +26,7 @@ the full layers' in FP8, `throughput` in NVFP4. The SSD tier is off in every pro
 | `HIBANA_MUSE_PREFILL` | `fp4` | [second copies](#prefill-copies) of the weights for prompts, 13.9 GiB |
 | `HIBANA_KV_FORMAT` | `fp8` | the full layers' K/V; NVFP4 there cost these weights 1.2 points of top-token agreement with the BF16 model |
 | `HIBANA_SPEC_POLICY`, `HIBANA_SPEC_LOOKUP` | `budget`, `47` | rows by their worth, and [copied drafts](#the-draft) |
+| `HIBANA_SPEC_TREE` | `32` | one request: [the draft's other choices](#the-draft) verified beside its best block |
 
 Drafts are accepted exactly, so what `fast` changes in the answers comes from the weights, the head and the K/V. Against
 `exact`, infer-bench's scored run (770 answers, prompts included; the mean of two runs) reads x1.26 [1.22, 1.30] and
@@ -128,6 +129,17 @@ alone: a file x1.23 +- 0.07, 8K x1.20 +- 0.16, code x1.02 +- 0.01; with exact ac
 x1.17 +- 0.11, 32K x1.14 +- 0.07. Those runs still relaxed copied drafts too. They are now accepted exactly:
 over 36 files to copy with one name changed (3:2.0), relaxed copying left 59 old names behind, exact copying 36, as many
 as without copying, at no loss of speed.
+
+With `HIBANA_SPEC_TREE=32` a round of one request also verifies the draft's second and third choices where its
+best block is unsure: a tree of at most 32 rows in up to four packed sequences (`engine/draft_tree.py`), accepted
+exactly: a greedy round follows the target's top tokens from node to node, a sampled one a draw from its law at each.
+A round takes about 4 ms longer. Decoding tokens/s of one request in `fast` against the block alone, paired by prompt,
++- one standard error; 48 rows read the same, as did the draft's NVFP4 weights in place of its 3-bit copies:
+
+| | Code | Math, nine languages | Reasoning | Copying a file | 8K | 32K |
+|---|---|---|---|---|---|---|
+| Greedy | x1.16 +- 0.05 | x1.11 +- 0.02 | x1.15 +- 0.04 | x1.08 +- 0.06 | x1.09 +- 0.06 | x1.00 +- 0.04 |
+| T = 1 | x1.07 +- 0.03 | x1.08 +- 0.03 | x1.03 +- 0.01 | x1.16 +- 0.04 | x1.01 +- 0.05 | - |
 
 Past its 2,048-token window the draft reads the pages the target attends to most (HiDraft,
 [operations](operations.md#settings)), ranked by the queries and keys of layer 27, the middle full layer. Its pages go to

@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from hibana.engine.rejection import corrected_distribution, distribution, verify_row
@@ -192,3 +193,14 @@ def test_relaxed_rows_accept_what_rejection_would_not():
         assert int(a2) >= int(a)  # the same uniforms: an exact accept stays an accept
         assert not rx[:int(a)].any() and not rx[int(a2):].any()  # flags: relaxed-only accepts inside the prefix
     assert exact_accepts < 20 and relaxed_accepts >= 400
+
+
+@pytest.mark.parametrize("params", [SamplingParams(temperature=0.9, top_k=4, top_p=0.9), SamplingParams(temperature=1.0, top_k=0, top_p=1.0)])
+def test_draw_follows_each_rows_law(params):
+    from hibana.engine.rejection import distribution, draw
+    logits = torch.randn(2, 8, generator=torch.Generator().manual_seed(0))
+    n = 40000
+    drawn = draw(logits.repeat(n, 1), params, torch.Generator().manual_seed(1)).view(n, 2)
+    seen = torch.stack([torch.bincount(drawn[:, i], minlength=8) for i in range(2)]) / n
+    law = distribution(logits, params)
+    assert (seen - law).abs().max() < 0.012 and not seen[law == 0].any()

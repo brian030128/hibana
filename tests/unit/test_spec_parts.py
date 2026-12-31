@@ -372,6 +372,19 @@ def test_lookup_copies_what_followed_the_longest_earlier_match():
     assert Lookup(20).find(run) == ([1, 2, 3] * 7)[:20]  # a match that reaches the end runs on into the draft
 
 
+def test_a_draft_tree_grows_where_the_block_is_unsure_and_accepts_the_targets_path():
+    from hibana.engine import draft_tree
+    # three positions, two candidates each: (chance, candidate, token) after either previous candidate, position 1 unsure
+    rows = [[[(0.9, 0, 10), (0.05, 1, 11)]] * 2, [[(0.5, 0, 20), (0.45, 1, 21)]] * 2, [[(0.9, 0, 30), (0.05, 1, 31)], [(0.9, 1, 41), (0.05, 0, 40)]]]
+    tree = draft_tree.grow(rows, 6, lambda nodes, chains: 0.1 * nodes)
+    assert tree.block == [10, 20, 30] and len(tree.chains) == 2
+    assert [[tree.tokens[n] for n in chain] for chain in tree.chains] == [[-1, 10, 20, 30], [21, 41]]
+    assert [tree.tokens[n] for n in tree.path(tree.chains[1][-1])] == [-1, 10, 21, 41]  # a branch reads its ancestors
+    follow = {-1: 10, 10: 21, 21: 41}
+    assert [tree.tokens[n] for n in tree.accept([follow.get(t, 99) for t in tree.tokens])] == [-1, 10, 21, 41]
+    assert draft_tree.grow(rows, 6, lambda nodes, chains: 0.0 if chains == 1 else 5.0) is None  # the block alone is worth more
+
+
 def test_row_budget_learns_the_round_time_beyond_its_graphs():
     """Rows follow the drafts' scores, so rows and tokens move together: the round's unmeasured time is one moving mean
     per bucket, and the timed graphs carry the rows."""

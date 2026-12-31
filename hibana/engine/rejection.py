@@ -38,6 +38,7 @@ class Proposal:
     # FP32 [B, k]: position j's probability of acceptance once positions < j were accepted (DFlash2's lattice).
     # It reads only the drafts before position j, never y_j, so a depth chosen from it keeps rejection sampling exact.
     acceptance: torch.Tensor | None = None
+    lattice: tuple[torch.Tensor, torch.Tensor] | None = None  # a DFlash2 block's (candidates, scores), the draft graph's own buffers
 
     def head(self, n: int) -> "Proposal":
         """The first n drafts of every request."""
@@ -253,6 +254,20 @@ def candidate_laws(logits, params):
         return None
     law = probs * (keep & nucleus)
     return law / law.sum(-1, keepdim=True), index
+
+
+def draw(logits, params, generator):
+    """One token from each row's own `distribution` law: logits [T, V] -> int64 [T], an independent uniform a row."""
+    laws = candidate_laws(logits[None], [params])
+    if laws is None:
+        law = distribution(logits, params)
+        index = None
+    else:
+        law, index = laws[0][0], laws[1][0]
+    cdf = law.cumsum(-1)
+    u = torch.rand(len(law), 1, device=law.device, generator=generator)
+    at = torch.searchsorted(cdf, (u * cdf[:, -1:]).contiguous(), right=True).clamp_max(law.shape[-1] - 1)
+    return (at if index is None else index.gather(1, at)).view(-1)
 
 
 def verify_batch(tokens, logits, params, generators, q=None, support=None, rng=None):
