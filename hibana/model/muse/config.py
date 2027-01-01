@@ -8,6 +8,7 @@ weights under BF16 activations.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -75,3 +76,21 @@ def check_config(target, snap: Path) -> dict:
     if cfg["architectures"] != [target.architecture] or wrong:
         raise ValueError(f"unexpected model config: arch={cfg['architectures']} mismatches={wrong}")
     return cfg
+
+
+# The sources whose arithmetic writes the K/V the SSD tier stores: the kernels, and the modules that dispatch them
+KERNEL_SOURCES = (tuple(Path(__file__).parents[2] / "kernels" / name for name in
+                        ("csrc/muse_attn.cu", "csrc/w3_gemm.cu", "csrc/fp4_gemm.cu", "muse.py", "w3.py", "fp4.py"))
+                  + tuple(Path(__file__).parent / name for name in ("model.py", "attention.py", "mixed.py", "prefill.py", "linear.py")))
+
+
+def arithmetic_identity(cfg) -> dict:
+    """What the SSD store keys a Muse server's stored prefixes by beyond the release: the mixed weights' files (by size
+    and modification time, as `snapshot_identity`), the prefill's format and the kernels' sources."""
+    identity = {"prefill": cfg.muse_prefill,
+                "kernels": hashlib.sha256(b"".join(p.read_bytes() for p in KERNEL_SOURCES)).hexdigest()[:16]}
+    if cfg.muse_weights:
+        root = Path(cfg.muse_weights)
+        stats = [(str(f.relative_to(root)), f.stat().st_size, f.stat().st_mtime_ns) for f in sorted(root.rglob("*.safetensors"))]
+        identity["mixed_weights"] = hashlib.sha256(repr(stats).encode()).hexdigest()[:16]
+    return identity

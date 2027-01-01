@@ -4,14 +4,12 @@ sublayer, normalized token embeddings and softcapped logits."""
 
 from __future__ import annotations
 
-import hashlib
 import time
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 
-from hibana import kernels
 from hibana.distributed import get_tp_info
 from hibana.engine.config import current
 from hibana.engine.context import ForwardContext, scratch_prefill_context
@@ -28,24 +26,6 @@ from hibana.model.rope import PartialRotary
 from hibana.target import MUSE, Target
 from hibana.weights.modelopt import unpack_fp4
 from hibana.weights.safetensors import SnapshotWeights
-
-
-# The sources whose arithmetic writes the K/V the SSD tier stores: the kernels, and the modules that dispatch them
-KERNEL_SOURCES = (tuple(Path(kernels.__file__).parent / name for name in
-                        ("csrc/muse_attn.cu", "csrc/w3_gemm.cu", "csrc/fp4_gemm.cu", "muse.py", "w3.py", "fp4.py"))
-                  + tuple(Path(__file__).parent / name for name in ("model.py", "attention.py", "mixed.py", "prefill.py", "linear.py")))
-
-
-def arithmetic_identity(cfg) -> dict:
-    """What the SSD store keys a Muse server's stored prefixes by beyond the release: the mixed weights' files (by size
-    and modification time, as `snapshot_identity`), the prefill's format and the kernels' sources."""
-    identity = {"prefill": cfg.muse_prefill,
-                "kernels": hashlib.sha256(b"".join(p.read_bytes() for p in KERNEL_SOURCES)).hexdigest()[:16]}
-    if cfg.muse_weights:
-        root = Path(cfg.muse_weights)
-        stats = [(str(f.relative_to(root)), f.stat().st_size, f.stat().st_mtime_ns) for f in sorted(root.rglob("*.safetensors"))]
-        identity["mixed_weights"] = hashlib.sha256(repr(stats).encode()).hexdigest()[:16]
-    return identity
 
 
 class PrefillPages:
@@ -125,7 +105,7 @@ class Muse:
         compile_kernels()
         torch.cuda.synchronize()
         self._extras, self._plans = PrefillPages(), None
-        self.arithmetic_identity = arithmetic_identity(cfg)
+        self.arithmetic_identity = c.arithmetic_identity(cfg)
         self.stream_bytes = sum(lin.bytes for _, lin in self.linears())
         if log:
             log(f"  weights loaded in {time.perf_counter() - started:.0f}s, {torch.cuda.memory_allocated() / 2**30:.1f} GiB allocated "
