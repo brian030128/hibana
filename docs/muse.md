@@ -107,23 +107,25 @@ difference beyond noise (`exact` against vLLM +0.6 points, 95% interval -0.5 to 
 
 ### More requests and the SSD tier
 
-infer-bench, short prompts: total output tokens/s and the median wait for the first token, one run a cell but for
-4 clients (the mean of two):
+infer-bench, short prompts: total output tokens/s and the median wait for the first token. Room for 16 is the mean of two
+runs; the others are one run, two at 4 clients, and read the 3-bit weights past 64 rows with an untuned kernel setting, which
+costs up to 6% from 8 clients on:
 
 | Prompts | Clients | Room for 4 | Room for 8 | Room for 16 (`fast`) |
 |---|---:|---:|---:|---:|
-| MGSM | 4 | 252.0, 0.33 s | not run | 243.7, 0.33 s |
-| | 8 | 252.8, 3.87 s | 375.2, 0.37 s | 376.1, 0.37 s |
-| | 16 | 252.2, 11.30 s | 374.9, 5.24 s | 468.4, 0.54 s |
-| Programs | 4 | 266.0, 0.33 s | not run | 257.3, 0.33 s |
-| | 8 | 270.1, 2.87 s | 393.5, 0.38 s | 394.4, 0.37 s |
-| | 16 | 266.6, 9.28 s | 403.9, 4.21 s | 489.4, 0.56 s |
-| Chat, T = 1 | 8 | 139.1, 7.14 s | 218.1, 0.25 s | 218.8, 0.25 s |
-| | 16 | 139.3, 20.22 s | 220.5, 8.98 s | 295.7, 0.33 s |
+| MGSM | 4 | 252.0, 0.33 s | not run | 243.3, 0.33 s |
+| | 8 | 252.8, 3.87 s | 375.2, 0.37 s | 388.7, 0.38 s |
+| | 16 | 252.2, 11.30 s | 374.9, 5.24 s | 499.0, 0.51 s |
+| Programs | 4 | 266.0, 0.33 s | not run | 261.5, 0.33 s |
+| | 8 | 270.1, 2.87 s | 393.5, 0.38 s | 419.1, 0.39 s |
+| | 16 | 266.6, 9.28 s | 403.9, 4.21 s | 525.0, 0.53 s |
+| Chat, T = 1 | 4 | not run | not run | 137.8, 0.22 s |
+| | 8 | 139.1, 7.14 s | 218.1, 0.25 s | 224.9, 0.25 s |
+| | 16 | 139.3, 20.22 s | 220.5, 8.98 s | 305.3, 0.34 s |
 
-Room for 16 costs about 3% of the total at 4 clients and nothing at one (97.4 tokens/s on programs, 96.9 with room for 4);
-`HIBANA_MAX_BATCH=4` takes it back. Each request decodes slower beside more others: MGSM's median is 70 tokens/s at 4, 51 at
-8 and 33 at 16.
+Room for 16 costs 2 to 3% of the total at 4 clients and nothing at one (97.4 tokens/s on programs, 96.9 with room for 4);
+`HIBANA_MAX_BATCH=4` takes it back. Each request decodes slower beside more others: MGSM's median is 67 tokens/s at 4, 53 at
+8 and 34 at 16.
 
 With the SSD tier, four prompts of 28K to 31K tokens stored before a restart of the server got their first token in 0.26 to
 0.33 s after it, where prefilling them took 7.0 to 7.8 s; two of 8K and 9K took 0.21 to 0.23 s instead of 1.7 to 2.2. The
