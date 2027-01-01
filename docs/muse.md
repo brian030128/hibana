@@ -126,9 +126,9 @@ Room for 16 costs about 3% of the total at 4 clients and nothing at one (97.4 to
 8 and 33 at 16.
 
 With the SSD tier, four prompts of 28K to 31K tokens stored before a restart of the server got their first token in 0.26 to
-0.33 s after it, where prefilling them took 7.0 to 7.8 s; two of 8K and 9K took 0.21 to 0.23 s instead of 1.7 to 2.2. Over
-two such restarts 11 of the 12 replies equal the ones a hit in memory gave, and the other one a hit in memory in the other run:
-greedy replies differ between runs with the rows verified, cold ones too.
+0.33 s after it, where prefilling them took 7.0 to 7.8 s; two of 8K and 9K took 0.21 to 0.23 s instead of 1.7 to 2.2. The
+replies equal those of a hit in memory as often as two hits in memory equal each other: greedy replies can differ between
+runs with the rows verified, above all a server's first.
 
 ## The draft
 
